@@ -20,6 +20,7 @@ agent-sessions read <会话ID>            # 自动识别平台；默认读前 4 
 agent-sessions search "<关键词>"        # 五个平台并发全量搜索，按最近活跃排序
 agent-sessions list --limit 10          # 五个平台最近的会话
 agent-sessions doctor                   # 检查各平台数据目录和后端脚本
+agent-sessions skill install            # 把本 Skill 装到本机已有的客户端并链接命令（另有 status / uninstall）
 ```
 
 在终端里默认输出可读文本，被程序调用时默认输出 JSON；`--text` / `--json` 可强制指定。
@@ -59,6 +60,8 @@ JSON 模式下 stdout 只有一个 JSON 文档，成功和失败都带 `schema_v
 | BACKEND_TIMEOUT | 1 | 后端超时；hint 给出加大 `AGENT_SESSIONS_TIMEOUT` 的重试命令 |
 | BACKEND_ERROR | 1 | 后端执行失败或输出无效 |
 | BACKEND_UNAVAILABLE | 1 | 选中的平台全部失败 |
+| SKILL_SOURCE_MISSING | 1 | 未找到同级的 SKILL.md |
+| SKILL_CONFLICT | 1 | 目标路径已存在冲突项；可按提示加 `--force` 替换 |
 | CLI_INTERNAL_ERROR | 1 | 未处理异常 |
 
 退出码 **0** 表示成功或部分成功，**1** 表示后端失败或内部错误，**2** 表示参数错误，**3** 表示会话未找到或 ID 有歧义；`doctor` 有任一平台失败就退出 1。

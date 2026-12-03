@@ -359,5 +359,142 @@ class Output(Base):
             self.assertNotIn(forbidden, source)
 
 
+class Skill(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.home = self.base / "home"
+        self.home.mkdir()
+        self.repo = self.base / "repo"
+        (self.repo / "scripts").mkdir(parents=True)
+        (self.repo / "backends" / "dsh").mkdir(parents=True)
+        (self.repo / "SKILL.md").write_text("---\nname: agent-sessions\ndescription: test\n---\n# agent-sessions\n")
+        (self.repo / "README.md").write_text("# readme\n")
+        (self.repo / "scripts" / "agent_sessions.py").write_text("#!/usr/bin/env python3\n")
+        (self.repo / "backends" / "dsh" / "sessions.py").write_text("# backend\n")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def invoke(self, argv, env_path=None):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        env = {"PATH": str(env_path if env_path is not None else self.home / ".local" / "bin")}
+        with patch.object(AS, "HOME", self.home), patch.object(AS, "SKILL_ROOT", self.repo), patch.dict(AS.os.environ, env):
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = AS.main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_install_detected_idempotent_status_and_uninstall(self):
+        (self.home / ".claude").mkdir()
+        (self.home / ".codex").mkdir()
+        (self.home / ".gemini" / "antigravity").mkdir(parents=True)
+        code, stdout, stderr = self.invoke(["skill", "install", "--json"])
+        out = json.loads(stdout)
+        self.assertEqual((code, out["status"], out["skill_name"], stderr), (0, "ok", "agent-sessions", ""))
+        by_p = {r["platform"]: r for r in out["platforms"]}
+        for p in ("claude-code", "codex", "agy"):
+            self.assertEqual((by_p[p]["action"], by_p[p]["mode"], by_p[p]["installed"]), ("installed", "symlink", True))
+            self.assertTrue(Path(by_p[p]["path"]).is_symlink())
+        for p in ("dsh", "trae"):
+            self.assertEqual((by_p[p]["action"], by_p[p]["installed"]), ("skipped", False))
+            self.assertFalse(Path(by_p[p]["path"]).exists())
+        self.assertEqual((out["bin"]["action"], out["bin"]["installed"], out["bin"]["in_path"]), ("installed", True, True))
+        self.assertEqual(out["warnings"], [])
+
+        # Re-running is idempotent
+        code2, stdout2, _ = self.invoke(["skill", "install", "--json"])
+        out2 = json.loads(stdout2)
+        self.assertEqual(code2, 0)
+        for p in ("claude-code", "codex", "agy"):
+            self.assertEqual({r["platform"]: r for r in out2["platforms"]}[p]["action"], "unchanged")
+        self.assertEqual(out2["bin"]["action"], "unchanged")
+
+        # Status reflects installed symlinks; text mode renders cleanly
+        code_s, text_s, _ = self.invoke(["skill", "status", "--text"])
+        self.assertEqual(code_s, 0)
+        self.assertIn("[ok ] claude-code", text_s)
+        self.assertIn("[ok ] bin", text_s)
+
+        # Uninstall cleans symlinks without touching source repo
+        code_u, stdout_u, _ = self.invoke(["skill", "uninstall", "--json"])
+        out_u = json.loads(stdout_u)
+        self.assertEqual(code_u, 0)
+        for p in ("claude-code", "codex", "agy"):
+            self.assertEqual({r["platform"]: r for r in out_u["platforms"]}[p]["action"], "removed")
+        self.assertEqual(out_u["bin"]["action"], "removed")
+        self.assertTrue((self.repo / "SKILL.md").is_file())
+
+    def test_source_inside_skills_dir_is_preserved(self):
+        src_in_claude = self.home / ".claude" / "skills" / "agent-sessions"
+        (src_in_claude / "scripts").mkdir(parents=True)
+        (src_in_claude / "SKILL.md").write_text("---\nname: agent-sessions\n---\n")
+        (src_in_claude / "scripts" / "agent_sessions.py").write_text("#!/usr/bin/env python3\n")
+        (self.home / ".codex").mkdir()
+        self.repo = src_in_claude
+        code, stdout, _ = self.invoke(["skill", "install", "--json"])
+        out = json.loads(stdout)
+        self.assertEqual(code, 0)
+        by_p = {r["platform"]: r for r in out["platforms"]}
+        self.assertEqual((by_p["claude-code"]["mode"], by_p["claude-code"]["action"]), ("source", "unchanged"))
+        self.assertFalse(src_in_claude.is_symlink())
+        self.assertEqual((by_p["codex"]["mode"], by_p["codex"]["action"]), ("symlink", "installed"))
+        # Uninstall never deletes the active source directory
+        code_u, stdout_u, _ = self.invoke(["skill", "uninstall", "--json"])
+        out_u = json.loads(stdout_u)
+        self.assertEqual(code_u, 0)
+        self.assertEqual({r["platform"]: r for r in out_u["platforms"]}["claude-code"]["action"], "kept_source")
+        self.assertTrue((src_in_claude / "SKILL.md").is_file())
+
+    def test_copy_mode_conflicts_force_and_bare_home_fallback(self):
+        # Bare home with zero clients -> falls back to universal ~/.agents/skills + PATH warning
+        code, stdout, _ = self.invoke(["skill", "install", "--copy", "--json"], env_path="/usr/bin")
+        out = json.loads(stdout)
+        self.assertEqual(code, 0)
+        by_p = {r["platform"]: r for r in out["platforms"]}
+        self.assertEqual((by_p["agy"]["action"], by_p["agy"]["mode"]), ("installed", "copy"))
+        self.assertTrue((Path(by_p["agy"]["path"]) / "backends" / "dsh" / "sessions.py").is_file())
+        # In --copy mode, bin points to the copied skill script so temp checkouts can be deleted
+        self.assertEqual(Path(out["bin"]["path"]).resolve(), (Path(by_p["agy"]["path"]) / "scripts" / "agent_sessions.py").resolve())
+        self.assertEqual({w["code"] for w in out["warnings"]}, {"NO_CLIENTS_DETECTED", "BIN_NOT_IN_PATH"})
+
+        # Switching from --copy to symlink without --force reports conflict, then --force updates it
+        code_c, stdout_c, _ = self.invoke(["skill", "install", "-p", "agy", "--no-bin", "--json"])
+        out_c = json.loads(stdout_c)
+        self.assertEqual((code_c, out_c["status"], out_c["error"]["code"]), (1, "error", "SKILL_CONFLICT"))
+        self.assertIn("--force", out_c["error"]["next_command"])
+
+        code_f, stdout_f, _ = self.invoke(["skill", "install", "-p", "agy", "--no-bin", "--force", "--json"])
+        out_f = json.loads(stdout_f)
+        self.assertEqual((code_f, out_f["platforms"][0]["action"], out_f["platforms"][0]["mode"]), (0, "updated", "symlink"))
+
+        # Unrelated non-skill directory is never deleted even with --force
+        unrelated = self.home / ".trae" / "skills" / "agent-sessions"
+        unrelated.mkdir(parents=True)
+        (unrelated / "keep.txt").write_text("user data")
+        code_u, stdout_u, _ = self.invoke(["skill", "install", "-p", "trae", "--no-bin", "--force", "--json"])
+        out_u = json.loads(stdout_u)
+        self.assertEqual((code_u, out_u["error"]["code"]), (1, "SKILL_CONFLICT"))
+        self.assertTrue((unrelated / "keep.txt").is_file())
+
+    def test_typos_and_validation_errors(self):
+        for argv, code, expected_next in (
+            (["skill"], "CLI_ARGS_MISSING", "agent-sessions skill install --json"),
+            (["skil", "install"], "CLI_PARSE_ERROR", "agent-sessions skill install --json"),
+            (["skill", "instal"], "CLI_PARSE_ERROR", "agent-sessions skill install --json"),
+            (["skill", "install", "--frce"], "CLI_PARSE_ERROR", "agent-sessions skill install --force --json"),
+            (["skill", "install", "--all", "-p", "codex"], "CLI_INPUT_ERROR", "agent-sessions skill install --all --json"),
+            (["skill", "install", "--name", "../bad"], "CLI_INPUT_ERROR", "agent-sessions skill install --json"),
+        ):
+            with self.subTest(argv=argv):
+                exit_code, stdout, stderr = self.invoke([*argv, "--json"])
+                out = json.loads(stdout)
+                self.assertEqual((exit_code, out["error"]["code"], stderr), (2, code, ""))
+                self.assertEqual(out["error"]["next_command"], expected_next)
+
+        (self.repo / "SKILL.md").unlink()
+        exit_code, stdout, _ = self.invoke(["skill", "status", "--json"])
+        self.assertEqual((exit_code, json.loads(stdout)["error"]["code"]), (1, "SKILL_SOURCE_MISSING"))
+
+
 if __name__ == "__main__":
     unittest.main()

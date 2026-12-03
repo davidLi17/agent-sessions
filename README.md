@@ -16,16 +16,20 @@
 需要 Python 3.10+；读取 DSH 历史还需要 `zstd`（`brew install zstd`）。
 
 ```bash
-git clone https://github.com/davidLi17/agent-sessions ~/.claude/skills/agent-sessions
-ln -s ~/.claude/skills/agent-sessions/scripts/agent_sessions.py ~/.local/bin/agent-sessions
+git clone https://github.com/davidLi17/agent-sessions
+./agent-sessions/scripts/agent_sessions.py skill install
 agent-sessions doctor
 ```
 
-其他客户端共用同一份：
+`skill install` 会自动检测本机已有的客户端目录（DSH、Codex、Claude Code、TRAE CLI、Antigravity），把 Skill 软链过去，同时把命令链到 `~/.local/bin/agent-sessions`。
+
+后续新装了其他客户端，或需要查看、管理 Skill：
 
 ```bash
-ln -s ~/.claude/skills/agent-sessions ~/.codex/skills/agent-sessions
-ln -s ~/.claude/skills/agent-sessions ~/.agents/skills/agent-sessions
+agent-sessions skill install                # 自动为本机已有的客户端补齐 Skill
+agent-sessions skill install -p codex,agy   # 只装到指定客户端（加 --all 为全部五个客户端创建目录）
+agent-sessions skill status                 # 查看各客户端与命令入口的安装状态
+agent-sessions skill uninstall              # 移除已安装的软链或副本
 ```
 
 ## 用法
@@ -45,7 +49,7 @@ agent-sessions doctor                           # 检查各平台数据目录
 
 ```text
 $ agent-sessions serch CDN --limit 1
-✗ argument command: invalid choice: 'serch' (choose from 'doctor', 'list', 'search', 'read')
+✗ argument command: invalid choice: 'serch' (choose from 'doctor', 'list', 'search', 'read', 'skill')
   Hint: Did you mean `search`? Run `agent-sessions search CDN --limit 1`.
   Next: agent-sessions search CDN --limit 1
 ```

@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -21,9 +22,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HOME = Path.home()
+SKILL_ROOT = Path(__file__).resolve().parent.parent
 # Backends bundled next to this file (repo layout: <root>/scripts/agent_sessions.py + <root>/backends/<name>/sessions.py)
 # win over the per-platform skills installed under ~/.codex or ~/.agents. AGENT_SESSIONS_BACKENDS overrides both.
-BUNDLED = Path(os.environ.get("AGENT_SESSIONS_BACKENDS") or Path(__file__).resolve().parent.parent / "backends")
+BUNDLED = Path(os.environ.get("AGENT_SESSIONS_BACKENDS") or SKILL_ROOT / "backends")
 
 
 def backend_script(name: str, installed: str) -> Path:
@@ -85,6 +87,13 @@ BACKENDS = {
     },
 }
 ALIASES = {"traex": "trae", "trae-cli": "trae", "antigravity": "agy", "claude": "claude-code", "cc": "claude-code"}
+SKILL_TARGETS = {
+    "dsh": {"roots": (".dsh",), "skills_dir": ".dsh/skills"},
+    "codex": {"roots": (".codex",), "skills_dir": ".codex/skills"},
+    "claude-code": {"roots": (".claude",), "skills_dir": ".claude/skills"},
+    "trae": {"roots": (".trae",), "skills_dir": ".trae/skills"},
+    "agy": {"roots": (".gemini/antigravity", ".gemini/antigravity-cli", ".agents"), "skills_dir": ".agents/skills"},
+}
 
 
 # ---------------------------------------------------------------- errors and public commands
@@ -111,6 +120,8 @@ HINTS = {
     "BACKEND_TIMEOUT": ("Check the backend or increase AGENT_SESSIONS_TIMEOUT", "doctor"),
     "BACKEND_ERROR": ("Check the backend", "doctor"),
     "BACKEND_UNAVAILABLE": ("Check the selected backends", "doctor"),
+    "SKILL_SOURCE_MISSING": ("Run from an agent-sessions checkout containing SKILL.md", "skill --help"),
+    "SKILL_CONFLICT": ("Re-run with --force to replace existing targets", "skill install --force"),
     "CLI_INTERNAL_ERROR": ("Check the backend setup", "doctor"),
 }
 
@@ -133,7 +144,7 @@ def retry_command(a, omit=(), updates=None) -> str:
         tokens = [token for token in tokens if not token.startswith(flag + "=")]
         while flag in tokens:
             i = tokens.index(flag)
-            del tokens[i:i + (1 if flag in ("--commentary", "--raw", "--recent-only") else 2)]
+            del tokens[i:i + (1 if flag in ("--commentary", "--raw", "--recent-only", "--all", "--copy", "--force", "--no-bin") else 2)]
     for flag, value in (updates or {}).items():
         tokens += [flag, str(value)]
     return public_command(tokens, a)
@@ -142,7 +153,7 @@ def retry_command(a, omit=(), updates=None) -> str:
 def to_error_payload(err, a, argv) -> dict:
     lead, fallback = HINTS[err.code]
     sub = getattr(a, "command", None)
-    if fallback == "--help" and sub in ("read", "search", "list", "doctor"):
+    if fallback == "--help" and sub in ("read", "search", "list", "doctor", "skill"):
         fallback = sub + " --help"
     command = err.next_command
     if command is None and err.code == "CLI_INPUT_ERROR" and getattr(a, "_argv", None):
@@ -807,6 +818,263 @@ def cmd_read(a):
     return out
 
 
+# ---------------------------------------------------------------- skill management
+def same_resolved(path: Path, expected: Path) -> bool:
+    try:
+        return path.resolve(strict=True) == expected.resolve(strict=True)
+    except OSError:
+        return False
+
+
+def is_managed_skill_dir(path: Path) -> bool:
+    return (not path.is_symlink() and path.is_dir()
+            and (path / "SKILL.md").is_file() and (path / "scripts" / "agent_sessions.py").is_file())
+
+
+def default_skill_name(src_root: Path) -> str:
+    skill_md = src_root / "SKILL.md"
+    if not skill_md.is_file():
+        raise CliError("SKILL_SOURCE_MISSING", f"SKILL.md not found in {src_root}",
+                       next_command="agent-sessions skill --help", details={"source": str(src_root)})
+    text = skill_md.read_text(encoding="utf-8", errors="replace")
+    m = re.match(r"\A---\s*\n(.*?)\n---", text, re.S)
+    if m:
+        nm = re.search(r"(?m)^name:\s*(.+?)\s*$", m.group(1))
+        if nm:
+            cleaned = nm.group(1).strip().strip("\"'")
+            if cleaned:
+                return cleaned
+    return src_root.name or "agent-sessions"
+
+
+def resolve_skill_name(raw: str | None, src_root: Path) -> str:
+    default = default_skill_name(src_root)
+    name = default if raw is None else raw.strip()
+    if not name or name in (".", "..") or "/" in name or "\\" in name or any(c.isspace() for c in name):
+        raise CliError("CLI_INPUT_ERROR", f"Invalid skill name: {raw!r}",
+                       next_command="agent-sessions skill install", details={"argument": "--name"}, exit_code=2)
+    return name
+
+
+def copy_skill_tree(src: Path, dst: Path):
+    dst.mkdir(parents=True, exist_ok=True)
+    ignore = shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".DS_Store")
+    for fname in ("SKILL.md", "README.md", "LICENSE"):
+        fp = src / fname
+        if fp.is_file():
+            shutil.copy2(fp, dst / fname)
+    for dname in ("scripts", "backends"):
+        dp = src / dname
+        if dp.is_dir():
+            shutil.copytree(dp, dst / dname, dirs_exist_ok=True, ignore=ignore)
+    entry = dst / "scripts" / "agent_sessions.py"
+    if entry.is_file():
+        entry.chmod(entry.stat().st_mode | 0o111)
+
+
+def inspect_skill_target(platform: str, skill_name: str, src_root: Path) -> dict:
+    cfg = SKILL_TARGETS[platform]
+    detected = any((HOME / r).exists() for r in cfg["roots"])
+    target = HOME / cfg["skills_dir"] / skill_name
+    base = {"platform": platform, "detected": detected, "path": str(target)}
+    if not os.path.lexists(target):
+        return {**base, "ok": True, "installed": False, "mode": None, "action": "not_installed"}
+    if not target.is_symlink() and same_resolved(target, src_root):
+        return {**base, "ok": True, "detected": True, "installed": True, "mode": "source", "action": "installed", "source": str(src_root)}
+    if target.is_symlink():
+        points_to = str(os.readlink(target))
+        if same_resolved(target, src_root):
+            return {**base, "ok": True, "detected": True, "installed": True, "mode": "symlink", "action": "installed", "source": str(src_root)}
+        mode = "broken_symlink" if not target.exists() else "foreign_symlink"
+        return {**base, "ok": False, "detected": True, "installed": False, "mode": mode, "action": "conflict",
+                "points_to": points_to, "reason": f"existing symlink points to {points_to}"}
+    if is_managed_skill_dir(target):
+        return {**base, "ok": True, "detected": True, "installed": True, "mode": "copy", "action": "installed"}
+    return {**base, "ok": False, "detected": True, "installed": False, "mode": "conflict", "action": "conflict",
+            "reason": "non-agent-sessions path already exists"}
+
+
+def inspect_bin_target(bin_dir: Path, src_script: Path) -> dict:
+    bin_path = bin_dir / "agent-sessions"
+    path_entries = [Path(p).expanduser() for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    in_path = any(p == bin_dir or same_resolved(p, bin_dir) for p in path_entries)
+    base = {"path": str(bin_path), "bin_dir": str(bin_dir), "in_path": in_path}
+    if not os.path.lexists(bin_path):
+        return {**base, "ok": True, "installed": False, "mode": None, "action": "not_installed"}
+    if not bin_path.is_symlink() and same_resolved(bin_path, src_script):
+        return {**base, "ok": True, "installed": True, "mode": "source", "action": "installed", "source": str(src_script)}
+    if bin_path.is_symlink():
+        points_to = str(os.readlink(bin_path))
+        if same_resolved(bin_path, src_script):
+            return {**base, "ok": True, "installed": True, "mode": "symlink", "action": "installed", "source": str(src_script)}
+        mode = "broken_symlink" if not bin_path.exists() else "foreign_symlink"
+        return {**base, "ok": False, "installed": False, "mode": mode, "action": "conflict",
+                "points_to": points_to, "reason": f"existing symlink points to {points_to}"}
+    return {**base, "ok": False, "installed": False, "mode": "conflict", "action": "conflict",
+            "reason": "existing file is not a symlink"}
+
+
+def cmd_skill(a):
+    action = a.skill_action
+    all_flag = getattr(a, "all_platforms", False)
+    plat_arg = getattr(a, "platform", None)
+    if all_flag and plat_arg not in (None, "all"):
+        raise CliError("CLI_INPUT_ERROR", "Cannot combine --all with --platform",
+                       next_command=public_command(["skill", action, "--all"], a), details={"argument": "--all"}, exit_code=2)
+    explicit = all_flag or plat_arg is not None
+    names = parse_platforms(plat_arg) if plat_arg is not None else list(BACKENDS)
+    src_root = SKILL_ROOT.resolve()
+    skill_name = resolve_skill_name(getattr(a, "name", None), src_root)
+    src_script = src_root / "scripts" / "agent_sessions.py"
+    bin_dir = Path(a.bin_dir).expanduser() if getattr(a, "bin_dir", None) else HOME / ".local" / "bin"
+    no_bin = getattr(a, "no_bin", False)
+    force = getattr(a, "force", False)
+    copy_mode = getattr(a, "copy", False)
+    warnings = []
+
+    if action == "status":
+        rows = [inspect_skill_target(n, skill_name, src_root) for n in names]
+        bin_row = inspect_bin_target(bin_dir, src_script)
+        conflicts = [r["path"] for r in rows if not r["ok"]] + ([] if bin_row["ok"] else [bin_row["path"]])
+        out = {"command": "skill", "action": "status", "skill_name": skill_name, "source": str(src_root),
+               "platforms": rows, "bin": bin_row, "conflicts": conflicts,
+               "status": "partial" if conflicts else "ok", "warnings": warnings}
+        if conflicts:
+            out["next_command"] = public_command(["skill", "install", "--force"], a)
+        elif not any(r["installed"] for r in rows):
+            out["next_command"] = public_command(["skill", "install"], a)
+        return out
+
+    if action == "uninstall":
+        rows = []
+        for n in names:
+            cur = inspect_skill_target(n, skill_name, src_root)
+            target = Path(cur["path"])
+            if not os.path.lexists(target):
+                rows.append({**cur, "action": "not_installed"})
+            elif cur["mode"] == "source":
+                rows.append({**cur, "action": "kept_source", "reason": "active source directory is preserved"})
+            elif target.is_symlink() and (cur["mode"] == "symlink" or str(os.readlink(target)).rstrip("/").endswith((skill_name, "agent-sessions"))):
+                target.unlink()
+                rows.append({**cur, "ok": True, "installed": False, "mode": None, "action": "removed"})
+            elif cur["mode"] == "copy":
+                shutil.rmtree(target)
+                rows.append({**cur, "ok": True, "installed": False, "mode": None, "action": "removed"})
+            else:
+                rows.append(cur)
+        bin_row = None
+        if not no_bin:
+            cur_bin = inspect_bin_target(bin_dir, src_script)
+            bp = Path(cur_bin["path"])
+            if not os.path.lexists(bp):
+                bin_row = {**cur_bin, "action": "not_installed"}
+            elif cur_bin["mode"] == "source":
+                bin_row = {**cur_bin, "action": "kept_source"}
+            elif bp.is_symlink() and (cur_bin["mode"] == "symlink" or str(os.readlink(bp)).endswith("agent_sessions.py")):
+                bp.unlink()
+                bin_row = {**cur_bin, "ok": True, "installed": False, "mode": None, "action": "removed"}
+            else:
+                bin_row = cur_bin
+        conflicts = [r["path"] for r in rows if not r["ok"]] + ([bin_row["path"]] if bin_row and not bin_row["ok"] else [])
+        return {"command": "skill", "action": "uninstall", "skill_name": skill_name, "source": str(src_root),
+                "platforms": rows, "bin": bin_row, "conflicts": conflicts,
+                "status": "partial" if conflicts else "ok", "warnings": warnings}
+
+    # action == "install"
+    initial = {n: inspect_skill_target(n, skill_name, src_root) for n in names}
+    fallback_agy = not explicit and not any(r["detected"] or os.path.lexists(r["path"]) for r in initial.values())
+    if fallback_agy:
+        warnings.append({"code": "NO_CLIENTS_DETECTED",
+                         "message": "No client home directories detected; installing to universal ~/.agents/skills (pass --all for all clients)"})
+    rows = []
+    first_copy_dir: Path | None = None
+    for n in names:
+        cur = initial[n]
+        target = Path(cur["path"])
+        should_install = explicit or cur["detected"] or os.path.lexists(target) or (fallback_agy and n == "agy")
+        if not should_install:
+            rows.append({**cur, "action": "skipped", "reason": "client home not found"})
+            continue
+        if cur["mode"] == "source":
+            rows.append({**cur, "action": "unchanged"})
+            continue
+        if cur["mode"] == "symlink" and not copy_mode:
+            rows.append({**cur, "action": "unchanged"})
+            continue
+        if os.path.lexists(target):
+            if not force:
+                reason = cur.get("reason") or f"existing {cur['mode']} installation; pass --force to replace"
+                rows.append({**cur, "ok": False, "action": "conflict", "reason": reason})
+                continue
+            if target.is_symlink():
+                target.unlink()
+            elif is_managed_skill_dir(target):
+                shutil.rmtree(target)
+            else:
+                rows.append({**cur, "ok": False, "action": "conflict",
+                             "reason": "refusing to delete non-agent-sessions path; remove it manually"})
+                continue
+            act = "updated"
+        else:
+            act = "installed"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if copy_mode:
+            copy_skill_tree(src_root, target)
+            first_copy_dir = first_copy_dir or target
+            rows.append({"platform": n, "detected": cur["detected"], "ok": True, "installed": True,
+                         "mode": "copy", "action": act, "path": str(target), "source": str(src_root)})
+        else:
+            target.symlink_to(src_root)
+            rows.append({"platform": n, "detected": cur["detected"], "ok": True, "installed": True,
+                         "mode": "symlink", "action": act, "path": str(target), "source": str(src_root)})
+
+    bin_row = None
+    if not no_bin:
+        bin_src = (first_copy_dir / "scripts" / "agent_sessions.py") if (copy_mode and first_copy_dir) else src_script
+        if bin_src.is_file():
+            bin_src.chmod(bin_src.stat().st_mode | 0o111)
+        cur_bin = inspect_bin_target(bin_dir, bin_src)
+        bp = Path(cur_bin["path"])
+        if cur_bin["mode"] in ("source", "symlink"):
+            bin_row = {**cur_bin, "action": "unchanged"}
+        elif os.path.lexists(bp):
+            if force and bp.is_symlink():
+                bp.unlink()
+                bin_dir.mkdir(parents=True, exist_ok=True)
+                bp.symlink_to(bin_src)
+                bin_row = {**inspect_bin_target(bin_dir, bin_src), "action": "updated"}
+            else:
+                reason = cur_bin.get("reason") or "existing file is not a symlink; remove manually"
+                bin_row = {**cur_bin, "ok": False, "action": "conflict", "reason": reason}
+        else:
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            bp.symlink_to(bin_src)
+            bin_row = {**inspect_bin_target(bin_dir, bin_src), "action": "installed"}
+        if bin_row["ok"] and not bin_row["in_path"]:
+            warnings.append({"code": "BIN_NOT_IN_PATH",
+                             "message": f"{bin_dir} is not on PATH; add `export PATH=\"{bin_dir}:$PATH\"` to your shell profile"})
+
+    conflicts = [r["path"] for r in rows if not r["ok"]] + ([bin_row["path"]] if bin_row and not bin_row["ok"] else [])
+    succeeded = sum(1 for r in rows if r["ok"] and r["installed"]) + (1 if bin_row and bin_row["ok"] and bin_row["installed"] else 0)
+    force_tokens = list(getattr(a, "_argv", None) or ["skill", "install"])
+    if "--force" not in force_tokens:
+        force_tokens.append("--force")
+    force_cmd = public_command(force_tokens, a)
+    if conflicts and succeeded == 0:
+        nxt = public_command(["skill", "status"], a) if force else force_cmd
+        hint = ("Remove or back up the conflicting path manually, then re-run."
+                if force else f"Re-run with --force to replace existing symlinks: `{force_cmd}`.")
+        raise CliError("SKILL_CONFLICT", f"Skill install blocked by existing target: {conflicts[0]}",
+                       hint=hint, next_command=nxt,
+                       details={"conflicts": conflicts, "platforms": rows, "bin": bin_row}, exit_code=1)
+    out = {"command": "skill", "action": "install", "skill_name": skill_name, "source": str(src_root),
+           "platforms": rows, "bin": bin_row, "conflicts": conflicts,
+           "status": "partial" if conflicts else "ok", "warnings": warnings}
+    if conflicts:
+        out["next_command"] = public_command(["skill", "status"], a) if force else force_cmd
+    return out
+
+
 # ---------------------------------------------------------------- text output
 def short(text: str, n: int) -> str:
     t = re.sub(r"\s+", " ", text or "").strip()
@@ -816,6 +1084,24 @@ def short(text: str, n: int) -> str:
 def render_text(out: dict) -> str:
     lines = []
     cmd = out["command"]
+    if cmd == "skill":
+        lines.append(f"skill: {out['skill_name']}  ({out['action']}, source: {out['source']})")
+        for r in out["platforms"]:
+            mark = "ERR" if not r["ok"] else ("-- " if r["action"] in ("skipped", "not_installed") else "ok ")
+            arrow = f" -> {r['source']}" if r.get("mode") == "symlink" and r.get("source") else ""
+            note = f" ({r['reason']})" if r.get("reason") else (f" [{r['mode']}]" if r.get("mode") in ("source", "copy") else "")
+            lines.append(f"[{mark}] {r['platform']:12s} {r['action']:13s} {r['path']}{arrow}{note}")
+        b = out.get("bin")
+        if b:
+            mark = "ERR" if not b["ok"] else ("-- " if b["action"] == "not_installed" else "ok ")
+            arrow = f" -> {b['source']}" if b.get("mode") == "symlink" and b.get("source") else ""
+            note = f" ({b['reason']})" if b.get("reason") else ""
+            lines.append(f"[{mark}] {'bin':12s} {b['action']:13s} {b['path']}{arrow}{note}")
+        for w in out.get("warnings", []):
+            lines.append(f"! {w['code']}: {w['message']}")
+        if out.get("next_command"):
+            lines.append(f"next: {out['next_command']}")
+        return "\n".join(lines)
     if cmd == "doctor":
         for p in out["platforms"]:
             mark = "ok " if p["ok"] else "ERR"
@@ -870,6 +1156,18 @@ def render_text(out: dict) -> str:
 
 
 # ---------------------------------------------------------------- main
+def collect_choices(parser: argparse.ArgumentParser, tokens: list[str]) -> list[str]:
+    out = list(parser._option_string_actions)
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            out += list(action.choices)
+            nxt = next((action.choices[t] for t in tokens if t in action.choices), None)
+            if nxt:
+                step = nxt.prog.split()[-1]
+                out += collect_choices(nxt, [t for t in tokens if t != step])
+    return out
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message):
         missing = "the following arguments are required" in message
@@ -886,21 +1184,17 @@ class Parser(argparse.ArgumentParser):
                 command = "agent-sessions search CDN"
             elif "session" in message:
                 command = "agent-sessions list"
+            elif "action" in message:
+                command = "agent-sessions skill install"
         else:
             bad = re.search(r"invalid choice: '([^']+)'|unrecognized arguments: (\S+)", message)
             if bad:
                 token = next(g for g in bad.groups() if g)
-                choices = list(self._option_string_actions)
-                for action in self._actions:
-                    if isinstance(action, argparse._SubParsersAction):
-                        choices += list(action.choices)
-                        selected = action.choices.get(sub[0]) if sub else None
-                        if selected:
-                            choices += list(selected._option_string_actions)
+                argv = getattr(Parser, "_argv", None) or sub
+                choices = collect_choices(self, list(argv))
                 suggestion = difflib.get_close_matches(token, choices, n=1)
                 if suggestion:
                     details["suggestion"] = suggestion[0]
-                    argv = getattr(Parser, "_argv", None)
                     if argv and token in argv:
                         # Typo with a close match: hand back the caller's own command, corrected.
                         command = public_command([suggestion[0] if t == token else t for t in argv])
@@ -997,13 +1291,38 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--max-chars", type=argument_type("--max-chars", pos_int), default=4000)
     r.add_argument("--commentary", action="store_true", help="include assistant progress messages")
     r.add_argument("--raw", action="store_true", help="also return the backend's original JSON")
+
+    sk = sub.add_parser("skill", help="install, check or remove the agent-sessions skill across clients")
+    common(sk, filters=False)
+    sk_sub = sk.add_subparsers(dest="skill_action", metavar="action", required=True)
+
+    def skill_common(sp):
+        common(sp, filters=False)
+        sp.add_argument("--bin-dir", help="CLI symlink directory (default ~/.local/bin)")
+        sp.add_argument("--name", help="installed skill folder name (default: name in SKILL.md)")
+
+    sk_ins = sk_sub.add_parser("install", help="install skill into detected clients and link ~/.local/bin/agent-sessions")
+    skill_common(sk_ins)
+    sk_ins.add_argument("--all", dest="all_platforms", action="store_true",
+                        help="install into all 5 clients even when client home directory does not exist yet")
+    sk_ins.add_argument("--copy", action="store_true", help="copy files instead of creating symlinks")
+    sk_ins.add_argument("--force", action="store_true", help="replace existing conflicting symlinks or managed copies")
+    sk_ins.add_argument("--no-bin", action="store_true", help="skip linking ~/.local/bin/agent-sessions")
+
+    sk_st = sk_sub.add_parser("status", help="check skill and CLI installation status across clients")
+    skill_common(sk_st)
+
+    sk_rm = sk_sub.add_parser("uninstall", help="remove installed skill symlinks/copies and CLI symlink")
+    skill_common(sk_rm)
+    sk_rm.add_argument("--all", dest="all_platforms", action="store_true", help="check all 5 clients")
+    sk_rm.add_argument("--no-bin", action="store_true", help="keep ~/.local/bin/agent-sessions")
     return p
 
 
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     as_text = "--json" not in argv and ("--text" in argv or sys.stdout.isatty())
-    sub = next((token for token in argv if token in ("read", "search", "list", "doctor")), None)
+    sub = next((token for token in argv if token in ("read", "search", "list", "doctor", "skill")), None)
     a = argparse.Namespace(command=sub, json=not as_text, _argv=argv)
     try:
         p = build_parser()
@@ -1024,8 +1343,8 @@ def main(argv=None) -> int:
             if value is not None and named is not None and value != named:
                 raise CliError("CLI_INPUT_ERROR", f"Conflicting positional and --{key} values", details={"argument": "--" + key}, exit_code=2)
             setattr(a, key, named if named is not None else value)
-        parse_platforms(a.platform)
-        out = {"doctor": cmd_doctor, "list": cmd_list, "search": cmd_search, "read": cmd_read}[a.command](a)
+        parse_platforms(getattr(a, "platform", None))
+        out = {"doctor": cmd_doctor, "list": cmd_list, "search": cmd_search, "read": cmd_read, "skill": cmd_skill}[a.command](a)
         out = envelope(out)
         emit(out, as_text)
     except Exception as err:
@@ -1034,6 +1353,8 @@ def main(argv=None) -> int:
         emit(envelope({"command": a.command, "error": to_error_payload(err, a, argv)}, "error"), as_text)
         return err.exit_code
     if a.command == "doctor" and out.get("failed_platforms"):
+        return 1
+    if a.command == "skill" and out.get("conflicts"):
         return 1
     return 0
 
