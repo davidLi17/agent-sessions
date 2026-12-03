@@ -1,0 +1,1042 @@
+#!/usr/bin/env python3
+"""agent-sessions: one read-only entry for DSH / Codex / Claude Code / TRAE / AgY history.
+
+Thin dispatcher. Each platform keeps its own parser (sessions.py inside its
+*-session-context skill); this file only fans out, maps arguments, and
+normalizes the JSON so callers see one schema.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import difflib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HOME = Path.home()
+# Backends bundled next to this file (repo layout: <root>/scripts/agent_sessions.py + <root>/backends/<name>/sessions.py)
+# win over the per-platform skills installed under ~/.codex or ~/.agents. AGENT_SESSIONS_BACKENDS overrides both.
+BUNDLED = Path(os.environ.get("AGENT_SESSIONS_BACKENDS") or Path(__file__).resolve().parent.parent / "backends")
+
+
+def backend_script(name: str, installed: str) -> Path:
+    bundled = BUNDLED / name / "sessions.py"
+    return bundled if bundled.is_file() else HOME / installed
+
+
+TZ = dt.timezone(dt.timedelta(hours=8))  # Asia/Shanghai, matches every backend's default
+BIG = "1000000"  # "scan everything" for backends that cap sessions/messages by default
+BACKEND_TIMEOUT = 180
+SCHEMA_VERSION = "agent-sessions/2"
+
+# name -> backend description. `flags` lists optional capabilities of that script.
+BACKENDS = {
+    "dsh": {
+        "label": "DSH",
+        "script": backend_script("dsh", ".codex/skills/dsh-session-context/scripts/sessions.py"),
+        "workspace_flag": "--workspace",
+        "search_extra": [],
+        "read_flags": {"head", "tail"},
+        "list_key": "results",
+        "doctor": False,
+    },
+    "codex": {
+        "label": "Codex",
+        "script": backend_script("codex", ".codex/skills/codex-session-context/scripts/sessions.py"),
+        "workspace_flag": "--cwd",
+        "search_extra": ["--max-sessions", BIG, "--max-messages", BIG],
+        "read_flags": {"ordinal", "char_offset", "commentary"},
+        "list_key": "sessions",
+        "doctor": True,
+    },
+    "claude-code": {
+        "label": "Claude Code",
+        "script": backend_script("claude-code", ".codex/skills/claude-code-session-context/scripts/sessions.py"),
+        "workspace_flag": "--workspace",
+        "search_extra": ["--max-sessions", BIG],
+        "read_flags": {"head", "tail", "char_offset"},
+        "list_key": "results",
+        "doctor": True,
+    },
+    "trae": {
+        "label": "TRAE",
+        "script": backend_script("trae", ".codex/skills/traex-session-context/scripts/sessions.py"),
+        "workspace_flag": "--cwd",
+        "search_extra": ["--max-sessions", BIG, "--max-messages", BIG],
+        "read_flags": {"head", "tail", "ordinal", "char_offset", "commentary"},
+        "list_key": "sessions",
+        "doctor": True,
+    },
+    "agy": {
+        "label": "AgY",
+        "script": backend_script("agy", ".agents/skills/agy-session-context/scripts/sessions.py"),
+        "workspace_flag": "--workspace",
+        "search_extra": ["--max-sessions", BIG, "--max-messages", BIG],
+        "read_flags": {"head", "tail", "ordinal", "char_offset", "commentary"},
+        "list_key": "sessions",
+        "doctor": True,
+    },
+}
+ALIASES = {"traex": "trae", "trae-cli": "trae", "antigravity": "agy", "claude": "claude-code", "cc": "claude-code"}
+
+
+# ---------------------------------------------------------------- errors and public commands
+class CliError(LookupError):
+    def __init__(self, code, message, hint=None, next_command=None, details=None, exit_code=1):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.hint = hint
+        self.next_command = next_command
+        self.details = details or {}
+        self.exit_code = exit_code
+
+
+HINTS = {
+    "CLI_ARGS_MISSING": ("Supply the required argument", "--help"),
+    "CLI_PARSE_ERROR": ("Check the accepted arguments", "--help"),
+    "CLI_INPUT_ERROR": ("Correct the input", "--help"),
+    "READ_OPTION_UNSUPPORTED": ("Read with supported options", "read --help"),
+    "READ_OUT_OF_RANGE": ("Read a valid page", "read --help"),
+    "SESSION_NOT_FOUND": ("Search for the session", "list"),
+    "SESSION_AMBIGUOUS": ("Pick a full session ID", "list"),
+    "BACKEND_MISSING": ("Check the backend installation", "doctor"),
+    "BACKEND_TIMEOUT": ("Check the backend or increase AGENT_SESSIONS_TIMEOUT", "doctor"),
+    "BACKEND_ERROR": ("Check the backend", "doctor"),
+    "BACKEND_UNAVAILABLE": ("Check the selected backends", "doctor"),
+    "CLI_INTERNAL_ERROR": ("Check the backend setup", "doctor"),
+}
+
+
+def json_mode(a) -> bool:
+    return bool(getattr(a, "json", False))
+
+
+def public_command(tokens, a=None) -> str:
+    parts = [str(t) for t in tokens if t is not None]
+    parts = [t for t in parts if t not in ("--json", "--text")]
+    if json_mode(a):
+        parts.append("--json")
+    return "agent-sessions " + " ".join(shlex.quote(t) for t in parts)
+
+
+def retry_command(a, omit=(), updates=None) -> str:
+    tokens = list(getattr(a, "_argv", None) or [getattr(a, "command", "doctor")])
+    for flag in (*omit, *(updates or {})):
+        tokens = [token for token in tokens if not token.startswith(flag + "=")]
+        while flag in tokens:
+            i = tokens.index(flag)
+            del tokens[i:i + (1 if flag in ("--commentary", "--raw", "--recent-only") else 2)]
+    for flag, value in (updates or {}).items():
+        tokens += [flag, str(value)]
+    return public_command(tokens, a)
+
+
+def to_error_payload(err, a, argv) -> dict:
+    lead, fallback = HINTS[err.code]
+    sub = getattr(a, "command", None)
+    if fallback == "--help" and sub in ("read", "search", "list", "doctor"):
+        fallback = sub + " --help"
+    command = err.next_command
+    if command is None and err.code == "CLI_INPUT_ERROR" and getattr(a, "_argv", None):
+        flag = err.details.get("argument")
+        fixes = {"--offset": 0, "--ordinal": 0, "--char-offset": 0, "--head": 4, "--tail": 8, "--limit": 10, "--max-chars": 20000}
+        if flag in fixes:
+            command = retry_command(a, updates={flag: fixes[flag]})
+    command = command or public_command(shlex.split(fallback), a)
+    if json_mode(a) and not command.endswith(" --json"):
+        command += " --json"
+    hint = err.hint or f"{lead}: `{command}`."
+    if err.next_command and err.next_command != command:
+        hint = hint.replace(f"`{err.next_command}`", f"`{command}`")
+    return {"code": err.code, "message": err.message, "hint": hint,
+            "next_command": command, "details": err.details}
+
+
+def envelope(out, status=None) -> dict:
+    status = status or out.get("status", "ok")
+    return {"schema_version": SCHEMA_VERSION, **out, "status": status, "ok": status != "error"}
+
+
+def emit(out, as_text=False):
+    if as_text and out["status"] == "error":
+        err = out["error"]
+        print(f"✗ {err['message']}\n  Hint: {err['hint']}\n  Next: {err['next_command']}", file=sys.stderr)
+    else:
+        print(render_text(out) if as_text else json.dumps(out, ensure_ascii=False, indent=2))
+
+
+# ---------------------------------------------------------------- helpers
+def parse_platforms(value: str | None) -> list[str]:
+    if not value or value == "all":
+        return list(BACKENDS)
+    out = []
+    for raw in value.split(","):
+        if not raw.strip():
+            continue
+        name = ALIASES.get(raw.strip().lower(), raw.strip().lower())
+        if name not in BACKENDS:
+            raise CliError("CLI_INPUT_ERROR", f"unknown platform: {raw}",
+                           next_command="agent-sessions list -p dsh,codex",
+                           details={"argument": "--platform", "valid": list(BACKENDS), "aliases": ALIASES}, exit_code=2)
+        if name not in out:
+            out.append(name)
+    if not out:
+        raise CliError("CLI_INPUT_ERROR", "Select at least one platform", next_command="agent-sessions list -p dsh,codex",
+                       details={"argument": "--platform", "valid": list(BACKENDS), "aliases": ALIASES}, exit_code=2)
+    return out
+
+
+def split_platform_id(value: str) -> tuple[str | None, str]:
+    """`dsh:session-xxx` -> ("dsh", "session-xxx"); plain IDs -> (None, id)."""
+    if ":" in value:
+        head, tail = value.split(":", 1)
+        name = ALIASES.get(head.lower(), head.lower())
+        if name in BACKENDS:
+            return name, tail
+    return None, value
+
+
+def iso_time(value) -> str | None:
+    """Normalize any backend timestamp (ISO, epoch s, epoch ms) to ISO +08:00."""
+    if value in (None, ""):
+        return None
+    try:
+        if isinstance(value, (int, float)):
+            secs = value / 1000 if value > 1e11 else value
+            return dt.datetime.fromtimestamp(secs, TZ).isoformat(timespec="seconds")
+        d = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=TZ)
+        return d.astimezone(TZ).isoformat(timespec="seconds")
+    except (ValueError, TypeError, OSError):
+        return str(value)
+
+
+def bound_time(value: str | None) -> str | None:
+    """CLI --since/--until -> full ISO with timezone (Codex/TRAE require one)."""
+    if not value:
+        return None
+    v = value.strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
+        v += "T00:00:00"
+    try:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?", v):
+            raise ValueError("expected YYYY-MM-DD or ISO datetime")
+        d = dt.datetime.fromisoformat(v.replace("Z", "+00:00"))
+    except ValueError as err:
+        raise CliError("CLI_INPUT_ERROR", f"Invalid date: {value} ({err})",
+                       hint="Use `--since 2026-12-01` or `--since 2026-12-01T08:00:00`; run `agent-sessions list --since 2026-12-01`.",
+                       next_command="agent-sessions list --since 2026-12-01", exit_code=2) from err
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=TZ)
+    return d.isoformat(timespec="seconds")
+
+
+def first(d: dict, *keys):
+    for k in keys:
+        v = d.get(k)
+        if v not in (None, "", []):
+            return v
+    return None
+
+
+def diagnostics(items, code="BACKEND_WARNING", a=None) -> list:
+    if not items:
+        return []
+    out = []
+    for item in items:
+        if isinstance(item, str):
+            try:
+                item = json.loads(item)
+            except json.JSONDecodeError:
+                pass
+        if isinstance(item, dict):
+            row = {"code": item.get("code", code), "message": str(first(item, "message", "error", "warning") or item)}
+            if item.get("session_id"):
+                row["session_id"] = item["session_id"]
+        else:
+            row = {"code": code, "message": str(item)}
+        row["message"] = rewrite_backend_text(row["message"], a)
+        out.append(row)
+    return out
+
+
+def rewrite_backend_text(text, a=None, name=None, sid=None):
+    script = r"(?:(?:python3?|\S*/python3?)\s+(?:-B\s+)?)?(?:[^\s`]+/)?(?:agent_sessions|sessions)\.py"
+    def quoted(match):
+        tokens = shlex.split(match[1])
+        script_index = next(i for i, token in enumerate(tokens) if token.endswith(("sessions.py", "agent_sessions.py")))
+        tokens = tokens[script_index + 1:]
+        if "--session" in tokens and name:
+            i = tokens.index("--session")
+            selected = sid or tokens[i + 1]
+            del tokens[i:i + 2]
+            tokens.insert(1, f"{name}:{selected}")
+        return f"`{public_command(tokens, a)}`"
+    text = re.sub(r"`(" + script + r"[^`]*)`", quoted, str(text))
+    replacement = public_command(["read", f"{name}:{sid}"]) if name and sid else public_command([getattr(a, "command", "doctor")])
+    return re.sub(script + r"(?:\s+read)?(?:\s+--session\s+\S+)?", replacement, text)
+
+
+def backend_failure(name, message, exit_code=None, raw=None, code="BACKEND_ERROR", **details):
+    if isinstance(message, str):
+        try:
+            decoded = json.loads(message)
+            if isinstance(decoded, dict):
+                message = decoded.get("error", decoded.get("message", message))
+        except json.JSONDecodeError:
+            pass
+    if isinstance(message, dict):
+        details["backend_error"] = message
+        message = message.get("message", str(message))
+    message = str(message)
+    if code == "BACKEND_ERROR":
+        if "ambiguous session prefix" in message.lower() or "id prefix is ambiguous" in message.lower() or re.search(r"session selector matched (?:[2-9]|\d{2,}) logs", message):
+            code = "SESSION_AMBIGUOUS"
+        elif re.search(r"session not found|no matching session|session selector matched 0", message, re.I):
+            code = "SESSION_NOT_FOUND"
+        elif re.search(r"char-offset exceeds|ordinal absent|offset.*out of range", message, re.I):
+            code = "READ_OUT_OF_RANGE"
+    return {"ok": False, "exit": exit_code, "error": message, "code": code,
+            "details": {"backend": {"platform": name, "exit": exit_code, "raw": raw if raw is not None else message}, **details}}
+
+
+def run_backend(name: str, argv: list[str]) -> dict:
+    t0 = time.monotonic()
+    r = _run_backend(name, argv)
+    r["elapsed_s"] = round(time.monotonic() - t0, 2)
+    return r
+
+
+def _run_backend(name: str, argv: list[str]) -> dict:
+    """Run one backend script; return {ok, data|error, exit}. Exit 1 + JSON = partial."""
+    b = BACKENDS[name]
+    if not b["script"].is_file():
+        return backend_failure(name, f"backend script missing: {b['script']}", code="BACKEND_MISSING", script=str(b["script"]))
+    try:
+        timeout = int(os.environ.get("AGENT_SESSIONS_TIMEOUT", str(BACKEND_TIMEOUT)))
+    except ValueError as err:
+        raise CliError("CLI_INPUT_ERROR", "AGENT_SESSIONS_TIMEOUT must be an integer", exit_code=2,
+                       next_command="agent-sessions doctor", details={"argument": "AGENT_SESSIONS_TIMEOUT"}) from err
+    if timeout <= 0:
+        raise CliError("CLI_INPUT_ERROR", "AGENT_SESSIONS_TIMEOUT must be > 0", exit_code=2,
+                       next_command="agent-sessions doctor", details={"argument": "AGENT_SESSIONS_TIMEOUT"})
+    try:
+        p = subprocess.run([sys.executable, "-B", str(b["script"]), *argv],
+                           capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return backend_failure(name, f"timeout after {timeout}s", code="BACKEND_TIMEOUT")
+    except OSError as err:
+        return backend_failure(name, str(err))
+    try:
+        data = json.loads(p.stdout) if p.stdout.strip() else None
+    except json.JSONDecodeError:
+        data = None
+    if not isinstance(data, dict):
+        return backend_failure(name, (p.stderr or p.stdout).strip() or "Backend returned no JSON object", p.returncode)
+    if p.returncode not in (0, 1) or data.get("error"):
+        result = backend_failure(name, data.get("error", p.stderr or str(data)), p.returncode, raw=p.stdout or p.stderr)
+        if data.get("hint") or data.get("next_command") or data.get("candidates"):
+            result["details"]["backend_error"] = {**data, **result["details"].get("backend_error", {})}
+        return result
+    return {"ok": True, "exit": p.returncode, "partial": p.returncode == 1 or bool(data.get("partial")), "data": data}
+
+
+def fan_out(jobs: dict[str, list[str]]) -> dict[str, dict]:
+    with ThreadPoolExecutor(max_workers=len(jobs) or 1) as ex:
+        futures = {n: ex.submit(run_backend, n, argv) for n, argv in jobs.items()}
+        return {n: f.result() for n, f in futures.items()}
+
+
+def filter_args(name: str, a) -> list[str]:
+    b = BACKENDS[name]
+    argv = []
+    if getattr(a, "title", None):
+        argv += ["--title", a.title]
+    if getattr(a, "workspace", None):
+        argv += [b["workspace_flag"], a.workspace]
+    if getattr(a, "since", None):
+        argv += ["--since", bound_time(a.since)]
+    if getattr(a, "until", None):
+        argv += ["--until", bound_time(a.until)]
+    return argv
+
+
+def norm_session(name: str, s: dict, a=None) -> dict:
+    ws = first(s, "workspace", "cwd")
+    if ws is None and s.get("workspaces"):
+        ws = s["workspaces"][0]
+    sid = first(s, "session_id", "id")
+    return {
+        "platform": name,
+        "session_id": sid,
+        "title": first(s, "title", "name", "preview"),
+        "last_activity": iso_time(first(s, "last_activity", "updated_at_ms", "updated_at")),
+        "workspace": ws,
+        "messages": first(s, "total_messages", "step_count"),
+        "source_path": first(s, "source_path", "rollout_path", "transcript_path"),
+        "read": public_command(["read", f"{name}:{sid}"], a),
+    }
+
+
+def norm_message(m: dict, name=None, sid=None, a=None) -> dict:
+    out = {
+        "index": first(m, "message_index", "index", "step_index", "ordinal"),
+        "role": m.get("role"),
+        "time": iso_time(first(m, "time", "created_at", "created_at_ms")),
+        "text": first(m, "text", "snippet", "excerpt") or "",
+    }
+    if m.get("phase"):
+        out["phase"] = m["phase"]
+    for key in ("char_offset", "original_chars"):
+        if key in m:
+            out[key] = m[key]
+    truncated = bool(m["has_more_chars"]) if "has_more_chars" in m else bool(m.get("truncated"))
+    if truncated:
+        out["truncated"] = True
+        if m.get("next_char_offset") is not None:
+            out["next_char_offset"] = m["next_char_offset"]
+        if name and sid and out["index"] is not None:
+            caps = BACKENDS[name]["read_flags"]
+            tokens = ["read", f"{name}:{sid}"]
+            tokens += ["--ordinal", out["index"]] if "ordinal" in caps else ["--offset", out["index"], "--limit", 1]
+            if "char_offset" in caps and m.get("next_char_offset") is not None:
+                tokens += ["--char-offset", m["next_char_offset"], "--max-chars", 12000]
+            else:
+                tokens += ["--max-chars", max(20000, (getattr(a, "max_chars", 4000) or 4000) * 2, m.get("original_chars") or 0)]
+            if getattr(a, "commentary", False):
+                tokens.append("--commentary")
+            out["next_command"] = public_command(tokens, a)
+    if m.get("images"):
+        out["images"] = len(m["images"])
+    return out
+
+
+def sort_key(item: dict):
+    return item.get("last_activity") or ""
+
+
+def backend_error(name, r, a=None, sid=None) -> CliError:
+    code = r.get("code", "BACKEND_ERROR")
+    details = dict(r.get("details") or {})
+    message = rewrite_backend_text(r["error"], a, name, sid)
+    command = public_command(["doctor", "-p", name], a)
+    hint = None
+    if code == "BACKEND_TIMEOUT":
+        retry = retry_command(a) if a else public_command(["doctor", "-p", name])
+        hint = f"Run `AGENT_SESSIONS_TIMEOUT=600 {retry}`; narrow search with --recent-only, -p or --since."
+    elif details.get("backend_error", {}).get("hint"):
+        hint = rewrite_backend_text(details["backend_error"]["hint"], a, name, sid)
+    backend_next = details.get("backend_error", {}).get("next_command")
+    if backend_next:
+        rewritten = rewrite_backend_text(backend_next, a, name, sid)
+        if rewritten.startswith("agent-sessions "):
+            command = rewritten
+    elif hint:
+        embedded = re.search(r"`(agent-sessions [^`]+)`", hint)
+        if embedded:
+            command = embedded[1]
+    if "raise --max-chars" in r["error"] and sid:
+        command = public_command(["read", f"{name}:{sid}", "--max-chars", 20000], a)
+    return CliError(code, message, hint=hint, next_command=command, details=details,
+                    exit_code=3 if code.startswith("SESSION_") else 2 if code == "READ_OUT_OF_RANGE" else 1)
+
+
+def platform_status(name: str, r: dict, extra: dict | None = None, a=None) -> dict:
+    st = {"platform": name, "ok": r["ok"], "elapsed_s": r.get("elapsed_s")}
+    if not r["ok"]:
+        err = to_error_payload(backend_error(name, r, a), a, [])
+        st.update({"error": err["message"], "code": err["code"], "hint": err["hint"], "next_command": err["next_command"], "details": err["details"]})
+        st.update({"warnings": [], "errors": [], "warnings_omitted": 0, "errors_omitted": 0})
+        return st
+    d = r["data"]
+    if r.get("partial") or d.get("partial"):
+        st["partial"] = True
+    cov = d.get("coverage") or {}
+    for k in ("sessions_available", "sessions_attempted", "complete", "files_scanned"):
+        if k in cov:
+            st[k] = cov[k]
+    if "scanned_files" in d:
+        st["files_scanned"] = d["scanned_files"]
+    for key, code in (("warnings", "BACKEND_WARNING"), ("errors", "BACKEND_ERROR")):
+        rows = diagnostics(d.get(key), code, a)
+        st[key] = rows[:3]
+        st[key + "_omitted"] = max(0, len(rows) - 3)
+    if cov.get("complete") is False:
+        st["partial"] = True
+    if extra:
+        st.update(extra)
+    return st
+
+
+def platform_summary(rows, a):
+    failed = [r["platform"] for r in rows if not r["ok"]]
+    partial = [r["platform"] for r in rows if r.get("partial")]
+    if rows and len(failed) == len(rows):
+        raise CliError("BACKEND_UNAVAILABLE", "All selected platforms failed", next_command=public_command(["doctor"], a),
+                       details={"platforms": rows})
+    return {"failed_platforms": failed, "partial_platforms": partial, "complete": not failed and not partial,
+            "status": "partial" if failed else "ok"}
+
+
+def validate_filters(a):
+    for key in ("since", "until"):
+        value = getattr(a, key, None)
+        if value is not None:
+            try:
+                bound_time(value)
+            except CliError as err:
+                err.details["argument"] = "--" + key
+                raise
+
+
+def widen_command(a):
+    tokens = ["list"]
+    if getattr(a, "platform", None):
+        tokens += ["-p", a.platform]
+    return public_command(tokens, a)
+
+
+# ---------------------------------------------------------------- commands
+def cmd_doctor(a):
+    names = parse_platforms(a.platform)
+    jobs = {n: (["doctor"] if BACKENDS[n]["doctor"] else ["list", "--limit", "1"]) for n in names}
+    res = fan_out(jobs)
+    rows = []
+    for n in names:
+        r = res[n]
+        row = {**platform_status(n, r, a=a), "script": str(BACKENDS[n]["script"])}
+        if r["ok"]:
+            d = r["data"]
+            row["root"] = d.get("root")
+        rows.append(row)
+    return {"command": "doctor", "platforms": rows, **platform_summary(rows, a)}
+
+
+def cmd_list(a):
+    names = parse_platforms(a.platform)
+    validate_filters(a)
+    jobs = {n: ["list", "--limit", str(a.limit + 1), *filter_args(n, a)] for n in names}
+    res = fan_out(jobs)
+    sessions, status = [], []
+    for n in names:
+        r = res[n]
+        if r["ok"]:
+            d = r["data"]
+            items = d.get(BACKENDS[n]["list_key"]) or []
+            sessions += [norm_session(n, s, a) for s in items]
+            status.append(platform_status(n, r, {"total": first(d, "total", "total_matches"), "returned": len(items)}, a))
+        else:
+            status.append(platform_status(n, r, a=a))
+    sessions.sort(key=sort_key, reverse=True)
+    more = len(sessions) > a.limit or any((p.get("total") or 0) > p.get("returned", 0) for p in status if p["ok"])
+    out = {"command": "list", "returned": min(len(sessions), a.limit), "limit": a.limit,
+           "has_more": more, "truncated": more, "sessions": sessions[: a.limit], "platforms": status, **platform_summary(status, a)}
+    if not sessions:
+        out.update(hint=f"Widen the filters: `{widen_command(a)}`.", next_command=widen_command(a))
+    return out
+
+
+def cmd_search(a):
+    names = parse_platforms(a.platform)
+    validate_filters(a)
+    if not a.query.strip():
+        raise CliError("CLI_INPUT_ERROR", "Query must contain a non-space character", exit_code=2,
+                       details={"argument": "--query"}, next_command=public_command(["search", "CDN"], a))
+    per = str(a.limit + a.offset)
+    jobs = {}
+    for n in names:
+        argv = ["search", "--query", a.query, "--group-by-session", "--limit", per,
+                "--max-chars", str(a.max_chars), *filter_args(n, a)]
+        if a.full_scan:
+            argv += BACKENDS[n]["search_extra"]
+        jobs[n] = argv
+    res = fan_out(jobs)
+    results, status = [], []
+    for n in names:
+        r = res[n]
+        if not r["ok"]:
+            status.append(platform_status(n, r, a=a))
+            continue
+        d = r["data"]
+        items = d.get("results") if "results" in d else d.get("matches") or []
+        for it in items:
+            row = norm_session(n, it, a)
+            row["title_match"] = bool(it.get("title_match"))
+            row["hits"] = first(it, "message_matches", "matching_messages") or 0
+            snips = it.get("snippets") or it.get("excerpts") or []
+            row["snippets"] = [norm_message(s, n, row["session_id"], a) for s in snips[:3]]
+            results.append(row)
+        status.append(platform_status(n, r, {"matched_sessions": first(d, "matched_sessions", "total_matched_sessions", "total", "total_matches"), "returned": len(items)}, a))
+    results.sort(key=sort_key, reverse=True)
+    page = results[a.offset: a.offset + a.limit]
+    known = all(p["ok"] and p.get("matched_sessions") is not None for p in status)
+    matched = sum(p["matched_sessions"] for p in status) if known else None
+    more = len(results) > a.offset + a.limit or any((p.get("matched_sessions") or 0) > p.get("returned", 0) for p in status if p["ok"])
+    next_offset = a.offset + len(page) if more and page else None
+    out = {"command": "search", "query": a.query, "full_scan": a.full_scan,
+            "total": len(results), "offset": a.offset, "returned": len(page),
+            "matched_sessions": matched, "limit": a.limit, "has_more": more, "next_offset": next_offset,
+            "results": page, "platforms": status, **platform_summary(status, a)}
+    if next_offset is not None:
+        tokens = ["search", a.query, "--offset", next_offset, "--limit", a.limit, "--max-chars", a.max_chars]
+        for key in ("platform", "title", "workspace", "since", "until"):
+            if getattr(a, key, None):
+                tokens += ["--" + key, getattr(a, key)]
+        if not a.full_scan:
+            tokens.append("--recent-only")
+        out["next_command"] = public_command(tokens, a)
+    elif not page:
+        out.update(hint=f"Try fewer keywords or drop --since/--workspace; browse `{widen_command(a)}`.", next_command=widen_command(a))
+    return out
+
+
+def read_argv(name: str, sid: str, a, offset=None, limit=None, head=None, tail=None) -> list[str]:
+    caps = BACKENDS[name]["read_flags"]
+    check_read_options(name, sid, a)
+    argv = ["read", "--session", sid, "--max-chars", str(a.max_chars)]
+    if head is not None or tail is not None:
+        if head is not None:
+            argv += ["--head", str(head)]
+        if tail is not None:
+            argv += ["--tail", str(tail)]
+    else:
+        argv += ["--offset", str(offset or 0), "--limit", str(limit)]
+    if a.ordinal is not None:
+        argv = ["read", "--session", sid, "--max-chars", str(a.max_chars)]
+        # DSH / Claude Code index messages by position, so ordinal == offset there.
+        argv += ["--ordinal", str(a.ordinal)] if "ordinal" in caps else ["--offset", str(a.ordinal), "--limit", "1"]
+    if a.char_offset is not None:
+        argv += ["--char-offset", str(a.char_offset)]
+    if a.commentary:
+        argv += ["--commentary"]
+    return argv
+
+
+def check_read_options(name, sid, a):
+    for key in ("char_offset", "commentary"):
+        enabled = getattr(a, key, None) is not None if key == "char_offset" else getattr(a, key, False)
+        if enabled and key not in BACKENDS[name]["read_flags"]:
+            flag = "--" + key.replace("_", "-")
+            if key == "char_offset":
+                command = public_command(["read", f"{name}:{sid}", "--offset", a.ordinal if a.ordinal is not None else a.offset or 0,
+                                          "--limit", 1, "--max-chars", max(20000, a.max_chars)], a)
+            else:
+                command = retry_command(a, omit=(flag,)) if getattr(a, "_argv", None) else public_command(["read", f"{name}:{sid}"], a)
+            raise CliError("READ_OPTION_UNSUPPORTED", f"{name} read does not support {flag}", next_command=command,
+                           details={"platform": name, "option": flag,
+                                    "supported_platforms": [n for n, b in BACKENDS.items() if key in b["read_flags"]]}, exit_code=2)
+
+
+def ambiguity_candidates(name, r, a):
+    if r["ok"]:
+        meta = r["data"].get("session") or r["data"]
+        session = norm_session(name, meta, a)
+        return [{key: session[key] for key in ("platform", "session_id", "title", "last_activity", "read")}]
+    err = r["error"]
+    backend = (r.get("details") or {}).get("backend_error") or {}
+    candidates = backend.get("candidates")
+    if candidates:
+        out = []
+        for candidate in candidates:
+            meta = candidate if isinstance(candidate, dict) else {"id": candidate}
+            session = norm_session(name, meta, a)
+            if session["session_id"]:
+                out.append({key: session[key] for key in ("platform", "session_id", "title", "last_activity", "read")})
+        return out
+    match = re.search(r"(?:Ambiguous session prefix|ID prefix is ambiguous|session selector matched \d+ logs):\s*(.*)", err, re.I | re.S)
+    ids = [item.strip().strip("'\"") for item in match[1].split(",")] if match else []
+    return [{"platform": name, "session_id": sid, "title": None, "read": public_command(["read", f"{name}:{sid}"], a)}
+            for sid in ids if re.fullmatch(r"[\w.-]+", sid)]
+
+
+def resolve(a) -> tuple[str, str, dict]:
+    """Find which platform owns the ID. Returns (platform, id, probe data)."""
+    forced, sid = split_platform_id(a.session)
+    selected = parse_platforms(a.platform)
+    names = [forced] if forced else selected
+    probe = fan_out({n: ["read", "--session", sid, "--offset", "0", "--limit", "1", "--max-chars", "1"] for n in names})
+    hits = {n: r for n, r in probe.items() if r["ok"]}
+    amb = [n for n, r in probe.items() if not r["ok"] and r.get("code") == "SESSION_AMBIGUOUS"]
+    if amb or len(hits) > 1:
+        cands = [c for n in names if n in hits or n in amb for c in ambiguity_candidates(n, probe[n], a)]
+        command = cands[0]["read"] if cands else public_command(["list", "-p", ",".join(amb or hits)], a)
+        raise CliError("SESSION_AMBIGUOUS", f"ID prefix is ambiguous: {sid}", next_command=command,
+                       details={"candidates": cands[:10], "candidates_truncated": len(cands) > 10}, exit_code=3)
+    if not hits:
+        failed = [n for n in names if probe[n].get("code") != "SESSION_NOT_FOUND"]
+        if failed:
+            if len(names) == 1:
+                raise backend_error(names[0], probe[names[0]], a, sid)
+            raise CliError("BACKEND_UNAVAILABLE", "Session detection could not complete", next_command=public_command(["doctor"], a),
+                           details={"platforms": [platform_status(n, probe[n], a=a) for n in names]})
+        details = {"tried": {n: {"code": r.get("code", "BACKEND_ERROR"), "message": rewrite_backend_text(r["error"], a, n, sid)} for n, r in probe.items()}}
+        if not forced and ":" in a.session:
+            details.update(unrecognized_prefix=a.session.split(":", 1)[0], valid_prefixes=list(BACKENDS), aliases=ALIASES)
+        raise CliError("SESSION_NOT_FOUND", f"session not found: {sid}", next_command=public_command(["search", sid], a), details=details, exit_code=3)
+    name = next(iter(hits))
+    data = dict(hits[name]["data"])
+    if hits[name].get("partial"):
+        data["partial"] = True
+    meta = data.get("session") or data
+    return name, first(meta, "session_id", "id") or sid, data
+
+
+def total_of(d: dict):
+    s = d.get("session") if isinstance(d.get("session"), dict) else {}
+    total = first(d, "total_messages", "total")
+    return total if total is not None else first(s, "total_messages", "step_count")
+
+
+def read_range_error(name, sid, a, total, message):
+    if a.char_offset is not None and "char-offset" in message:
+        command = retry_command(a, updates={"--char-offset": 0})
+    else:
+        command = public_command(["read", f"{name}:{sid}", "--offset", max(0, (total or 0) - 20), "--limit", 20,
+                                  "--max-chars", a.max_chars], a)
+        if a.commentary:
+            command = public_command(shlex.split(command)[1:] + ["--commentary"], a)
+    return CliError("READ_OUT_OF_RANGE", message, next_command=command,
+                    details={"total_messages": total}, exit_code=2)
+
+
+def cmd_read(a):
+    parse_platforms(a.platform)
+    if a.head == 0 and a.tail == 0:
+        raise CliError("CLI_INPUT_ERROR", "--head and --tail cannot both be zero", exit_code=2,
+                       details={"argument": "--head/--tail"}, next_command=public_command(["read", a.session, "--head", 4, "--tail", 8], a))
+    forced, input_sid = split_platform_id(a.session)
+    if forced:
+        check_read_options(forced, input_sid, a)
+    elif len(parse_platforms(a.platform)) == 1:
+        check_read_options(parse_platforms(a.platform)[0], input_sid, a)
+    name, sid, probe = resolve(a)
+    check_read_options(name, sid, a)
+    caps = BACKENDS[name]["read_flags"]
+    total = total_of(probe)
+    position = a.ordinal if a.ordinal is not None and "ordinal" not in caps else a.offset
+    if position is not None and total is not None and position >= total:
+        raise read_range_error(name, sid, a, total, f"Message offset {position} is out of range")
+    sampled = a.offset is None and a.limit is None and a.ordinal is None
+    head, tail = (a.head, a.tail) if sampled else (None, None)
+    if sampled and head is None and tail is None:
+        head, tail = 4, 8
+    head, tail = head or 0, tail or 0
+    tail_failed = None
+    if sampled and "head" not in caps:
+        # Emulate head/tail with two paged reads (Codex has no --head/--tail).
+        total = total_of(probe) or 0
+        r1 = run_backend(name, read_argv(name, sid, a, offset=0, limit=head)) if head else {"ok": True, "data": {**probe, "messages": []}, "partial": probe.get("partial")}
+        if not r1["ok"]:
+            raise backend_error(name, r1, a, sid)
+        total = total_of(r1["data"]) or total
+        msgs = list(r1["data"].get("messages") or [])
+        start = max(head, total - (tail or 0))
+        if tail and start < total:
+            r2 = run_backend(name, read_argv(name, sid, a, offset=start, limit=tail))
+            if r2["ok"]:
+                msgs += r2["data"].get("messages") or []
+                r1["partial"] = r1.get("partial") or r2.get("partial")
+                r1["data"]["warnings"] = list(r1["data"].get("warnings") or []) + list(r2["data"].get("warnings") or [])
+                r1["data"]["errors"] = list(r1["data"].get("errors") or []) + list(r2["data"].get("errors") or [])
+            else:
+                tail_failed = {"code": "TAIL_READ_FAILED", "message": backend_error(name, r2, a, sid).message}
+        data = dict(r1["data"])
+        data["messages"] = msgs
+        data["omitted_messages"] = max(0, total - len(msgs))
+        data["next_offset"] = head if total > head + tail or tail_failed else None
+        r = {"ok": True, "data": data, "partial": r1.get("partial")}
+    else:
+        argv = read_argv(name, sid, a, offset=a.offset, limit=a.limit or 20, head=head if sampled else None, tail=tail if sampled else None)
+        r = run_backend(name, argv)
+        if not r["ok"]:
+            if r.get("code") == "READ_OUT_OF_RANGE":
+                raise read_range_error(name, sid, a, total, r["error"])
+            raise backend_error(name, r, a, sid)
+    d = r["data"]
+    meta_src = d.get("session") if isinstance(d.get("session"), dict) else d
+    session = norm_session(name, meta_src, a)
+    total = total_of(probe) if total_of(probe) is not None else total_of(d)
+    session["messages"] = total
+    messages = [norm_message(m, name, sid, a) for m in d.get("messages") or []]
+    warnings = diagnostics(d.get("warnings"), a=a)
+    if tail_failed:
+        warnings.append(tail_failed)
+    coverage = d.get("coverage") or {}
+    partial = bool(probe.get("partial") or r.get("partial") or d.get("partial") or tail_failed or coverage.get("complete") is False)
+    next_offset = d.get("next_offset")
+    if sampled and next_offset is None and total is not None and total > len(messages):
+        next_offset = min(head, total) if head < total - tail else None
+    if not sampled and a.ordinal is None and next_offset is None and messages and total is not None and (a.offset or 0) + len(messages) < total:
+        next_offset = (a.offset or 0) + len(messages)
+    if next_offset is not None and not sampled and next_offset <= (a.offset or 0):
+        next_offset = None
+    if a.ordinal is not None:
+        next_offset = None
+    complete = bool(d.get("complete_session_in_this_response", coverage.get("complete_session_in_this_response",
+                    total is not None and len(messages) == total and (a.offset or 0) == 0 and a.ordinal is None
+                    and all(not m.get("truncated") and not m.get("char_offset") for m in messages) and not warnings))) and not partial
+    if sampled and "head" not in caps:
+        complete = bool(total is not None and len(messages) == total and not partial and not warnings
+                        and not d.get("errors") and all(not m.get("truncated") and not m.get("char_offset") for m in messages))
+    out = {
+        "command": "read", "platform": name, "session": session,
+        "mode": "sample" if sampled else "page",
+        "returned": len(d.get("messages") or []),
+        "omitted_messages": d.get("omitted_messages"),
+        "next_offset": next_offset, "has_more": next_offset is not None,
+        "complete": complete, "partial": partial, "status": "partial" if partial else "ok",
+        "messages": messages, "warnings": warnings,
+        "errors": diagnostics(d.get("errors"), "BACKEND_ERROR", a),
+    }
+    if next_offset is not None:
+        tokens = ["read", f"{name}:{sid}", "--offset", next_offset, "--limit", a.limit or 20, "--max-chars", a.max_chars]
+        if a.commentary:
+            tokens.append("--commentary")
+        out["next_command"] = public_command(tokens, a)
+    if a.raw:
+        out["raw"] = d
+    return out
+
+
+# ---------------------------------------------------------------- text output
+def short(text: str, n: int) -> str:
+    t = re.sub(r"\s+", " ", text or "").strip()
+    return t if len(t) <= n else t[: n - 1] + "…"
+
+
+def render_text(out: dict) -> str:
+    lines = []
+    cmd = out["command"]
+    if cmd == "doctor":
+        for p in out["platforms"]:
+            mark = "ok " if p["ok"] else "ERR"
+            lines.append(f"[{mark}] {p['platform']:12s} {p.get('root') or p.get('error', '')}")
+            for w in p.get("warnings", []):
+                lines.append(f"        ! {short(w['message'], 140)}")
+            if not p["ok"]:
+                lines.append(f"        Hint: {p['hint']}")
+        return "\n".join(lines)
+    if cmd in ("list", "search"):
+        rows = out["sessions"] if cmd == "list" else out["results"]
+        if not rows:
+            lines.append("no matches")
+            lines.append(f"Hint: {out.get('hint', '')}")
+        for r in rows:
+            when = (r["last_activity"] or "")[:16].replace("T", " ")
+            hit = f"  hits={r['hits']}" + (" title" if r.get("title_match") else "") if cmd == "search" else ""
+            lines.append(f"{when}  [{r['platform']}] {r['title'] or '(untitled)'}{hit}")
+            lines.append(f"    id: {r['session_id']}")
+            for s in r.get("snippets", []):
+                lines.append(f"    #{s['index']} {s['role']}: {short(s['text'], 120)}")
+        lines.append("")
+        lines.append("platforms: " + "  ".join(
+            f"{p['platform']}={'ERR' if not p['ok'] else p.get('matched_sessions', p.get('total', 'ok'))}"
+            + ("*" if p.get("partial") else "") for p in out["platforms"]))
+        for p in out["platforms"]:
+            if not p["ok"]:
+                lines.append(f"  {p['platform']} error: {short(str(p['error']), 160)}")
+        if any(p.get("partial") for p in out["platforms"]):
+            lines.append("* = partial: some session content could not be read or scanned")
+        if out.get("next_command"):
+            lines.append(f"next: {out['next_command']}")
+        return "\n".join(lines)
+    s = out["session"]
+    lines.append(f"[{out['platform']}] {s['title']}  ({s['session_id']})")
+    lines.append(f"workspace: {s['workspace']}  last: {s['last_activity']}  messages: {s['messages']}")
+    if out.get("omitted_messages"):
+        lines.append(f"(sample: {out['omitted_messages']} messages omitted; page with --offset/--limit)")
+    for m in out["messages"]:
+        lines.append("")
+        lines.append(f"--- #{m['index']} {m['role']}  {m['time'] or ''}")
+        lines.append(m["text"] + (" …[truncated]" if m.get("truncated") else ""))
+        if m.get("next_command"):
+            lines.append(f"next: {m['next_command']}")
+    for w in out.get("warnings", []):
+        lines.append(f"! {w['code']}: {w['message']}")
+    if out.get("partial"):
+        lines.append("partial: some session content could not be read")
+    if out.get("next_command"):
+        lines.append(f"next: {out['next_command']}")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- main
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        missing = "the following arguments are required" in message
+        code = "CLI_ARGS_MISSING" if missing else "CLI_PARSE_ERROR"
+        sub = self.prog.split()[1:] or ([self._command] if getattr(self, "_command", None) else [])
+        command = public_command([*sub, "--help"])
+        details = {"usage": self.format_usage().strip()}
+        argument = re.search(r"argument ([^:]+):", message)
+        if argument:
+            details["argument"] = argument[1]
+        if missing:
+            details["argument"] = message.split(":", 1)[-1].strip()
+            if "query" in message:
+                command = "agent-sessions search CDN"
+            elif "session" in message:
+                command = "agent-sessions list"
+        else:
+            bad = re.search(r"invalid choice: '([^']+)'|unrecognized arguments: (\S+)", message)
+            if bad:
+                token = next(g for g in bad.groups() if g)
+                choices = list(self._option_string_actions)
+                for action in self._actions:
+                    if isinstance(action, argparse._SubParsersAction):
+                        choices += list(action.choices)
+                        selected = action.choices.get(sub[0]) if sub else None
+                        if selected:
+                            choices += list(selected._option_string_actions)
+                suggestion = difflib.get_close_matches(token, choices, n=1)
+                if suggestion:
+                    details["suggestion"] = suggestion[0]
+                    argv = getattr(Parser, "_argv", None)
+                    if argv and token in argv:
+                        # Typo with a close match: hand back the caller's own command, corrected.
+                        command = public_command([suggestion[0] if t == token else t for t in argv])
+                        raise CliError(code, message, hint=f"Did you mean `{suggestion[0]}`? Run `{command}`.",
+                                       next_command=command, details=details, exit_code=2)
+                    else:
+                        command = public_command([suggestion[0], "--help"] if not suggestion[0].startswith("-") else [*sub, "--help"])
+        raise CliError(code, message, next_command=command, details=details, exit_code=2)
+
+
+def nonneg_int(value):
+    try:
+        number = int(value)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from err
+    if number < 0:
+        raise CliError("CLI_INPUT_ERROR", f"Value must be >= 0: {value}", exit_code=2)
+    return number
+
+
+def pos_int(value):
+    number = nonneg_int(value)
+    if number == 0:
+        raise CliError("CLI_INPUT_ERROR", "Value must be > 0", exit_code=2)
+    return number
+
+
+def argument_type(flag, validator):
+    def validate(value):
+        try:
+            return validator(value)
+        except CliError as err:
+            err.details["argument"] = flag
+            raise
+    return validate
+
+
+def iso_bound(value):
+    bound_time(value)
+    return value
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = Parser(prog="agent-sessions",
+                                description="Read-only history across DSH, Codex, Claude Code, TRAE and AgY.")
+    def fmt_flags(parser, default):
+        g = parser.add_mutually_exclusive_group()
+        g.add_argument("--json", action="store_true", default=default,
+                       help="JSON output (default when stdout is not a TTY)")
+        g.add_argument("--text", action="store_true", default=default,
+                       help="human-readable output (default on a TTY)")
+
+    fmt_flags(p, False)
+    p.add_argument("--platform", "-p", default=None, help="comma-separated platforms (default all)")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    def common(sp, filters=True):
+        fmt_flags(sp, argparse.SUPPRESS)
+        sp.add_argument("--platform", "-p", default=argparse.SUPPRESS, help="comma list: dsh,codex,claude-code,trae,agy (default all)")
+        if filters:
+            sp.add_argument("--title")
+            sp.add_argument("--workspace", help="workspace / cwd path filter")
+            sp.add_argument("--since", type=argument_type("--since", iso_bound), help="inclusive, e.g. 2026-12-01 (Asia/Shanghai)")
+            sp.add_argument("--until", type=argument_type("--until", iso_bound), help="exclusive")
+
+    d = sub.add_parser("doctor", help="check each backend")
+    common(d, filters=False)
+
+    l = sub.add_parser("list", help="recent sessions across platforms")
+    common(l)
+    l.add_argument("--limit", type=argument_type("--limit", pos_int), default=10)
+
+    s = sub.add_parser("search", help="keyword search across platforms (full scan)")
+    s.add_argument("query", nargs="?")
+    s.add_argument("--query", dest="query_named", help="named alias for the query")
+    common(s)
+    s.add_argument("--limit", type=argument_type("--limit", pos_int), default=10)
+    s.add_argument("--offset", type=argument_type("--offset", nonneg_int), default=0)
+    s.add_argument("--max-chars", type=argument_type("--max-chars", pos_int), default=200)
+    s.add_argument("--recent-only", dest="full_scan", action="store_false",
+                   help="keep backends' default scan cap (faster, may miss older sessions)")
+
+    r = sub.add_parser("read", help="read one session; platform auto-detected from the ID")
+    r.add_argument("session", nargs="?", help="full ID, unique prefix, or platform:ID")
+    r.add_argument("--session", dest="session_named", help="named alias for the session ID")
+    fmt_flags(r, argparse.SUPPRESS)
+    r.add_argument("--platform", "-p", default=argparse.SUPPRESS, help="restrict detection to these platforms")
+    r.add_argument("--head", type=argument_type("--head", nonneg_int))
+    r.add_argument("--tail", type=argument_type("--tail", nonneg_int))
+    r.add_argument("--offset", type=argument_type("--offset", nonneg_int))
+    r.add_argument("--limit", type=argument_type("--limit", pos_int))
+    r.add_argument("--ordinal", type=argument_type("--ordinal", nonneg_int), help="single message by backend ordinal/step index")
+    r.add_argument("--char-offset", type=argument_type("--char-offset", nonneg_int))
+    r.add_argument("--max-chars", type=argument_type("--max-chars", pos_int), default=4000)
+    r.add_argument("--commentary", action="store_true", help="include assistant progress messages")
+    r.add_argument("--raw", action="store_true", help="also return the backend's original JSON")
+    return p
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    as_text = "--json" not in argv and ("--text" in argv or sys.stdout.isatty())
+    sub = next((token for token in argv if token in ("read", "search", "list", "doctor")), None)
+    a = argparse.Namespace(command=sub, json=not as_text, _argv=argv)
+    try:
+        p = build_parser()
+        p._command = sub
+        Parser._argv = argv  # subparsers are separate instances; share the raw argv for typo fixes
+        a = p.parse_args(argv)
+        a._argv = argv
+        a.json = not as_text
+        if "--json" in argv and "--text" in argv:
+            p.error("argument --text: not allowed with argument --json")
+        if a.command in ("read", "search"):
+            key = "session" if a.command == "read" else "query"
+            named = getattr(a, key + "_named")
+            value = getattr(a, key)
+            if value is None and named is None:
+                raise CliError("CLI_ARGS_MISSING", f"Missing --{key}", next_command="agent-sessions list" if key == "session" else "agent-sessions search CDN",
+                               details={"argument": "--" + key, "usage": p._subparsers._group_actions[0].choices[a.command].format_usage().strip()}, exit_code=2)
+            if value is not None and named is not None and value != named:
+                raise CliError("CLI_INPUT_ERROR", f"Conflicting positional and --{key} values", details={"argument": "--" + key}, exit_code=2)
+            setattr(a, key, named if named is not None else value)
+        parse_platforms(a.platform)
+        out = {"doctor": cmd_doctor, "list": cmd_list, "search": cmd_search, "read": cmd_read}[a.command](a)
+        out = envelope(out)
+        emit(out, as_text)
+    except Exception as err:
+        if not isinstance(err, CliError):
+            err = CliError("CLI_INTERNAL_ERROR", str(err), details={"type": type(err).__name__})
+        emit(envelope({"command": a.command, "error": to_error_payload(err, a, argv)}, "error"), as_text)
+        return err.exit_code
+    if a.command == "doctor" and out.get("failed_platforms"):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
