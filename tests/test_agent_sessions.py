@@ -1,8 +1,11 @@
 """Unit tests for agent_sessions.py using fake backend scripts (never touches real history)."""
+import errno
 import importlib.util
 import io
 import json
+import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -119,6 +122,61 @@ class Helpers(unittest.TestCase):
         self.assertFalse(AS.confident([("--tail", 0.8), ("--title", 0.73)]))  # near tie
         self.assertFalse(AS.confident([("read", 0.67)]))  # too far off
         self.assertFalse(AS.confident([]))
+
+
+class Process(unittest.TestCase):
+    def test_cli_streams_use_utf8_even_with_ascii_environment(self):
+        env = {**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": "ascii:strict"}
+        p = subprocess.run([sys.executable, "-B", AS.__file__, "serch", "--text"],
+                           capture_output=True, encoding="utf-8", env=env, timeout=10)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("✗", p.stderr)
+
+    def test_backend_utf8_and_invalid_bytes(self):
+        env = {"PYTHONUTF8": "0", "PYTHONIOENCODING": "ascii:strict"}
+        script = ("import os, sys; print(os.environ['PYTHONUTF8']); print('中文'); "
+                  "sys.stderr.buffer.write(bytes([255]))")
+        with patch.dict(os.environ, env):
+            p = AS.spawn_backend([sys.executable, "-B", "-c", script], 10)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "1\n中文\n", "\ufffd"))
+
+    def test_windows_timeout_falls_back_when_taskkill_fails(self):
+        cmd = [sys.executable, "-B", "slow.py"]
+        with patch.object(AS, "WINDOWS", True), \
+             patch.object(subprocess, "CREATE_NEW_PROCESS_GROUP", 512, create=True), \
+             patch.object(subprocess, "Popen") as popen, \
+             patch.object(subprocess, "run", side_effect=OSError("taskkill unavailable")) as taskkill:
+            proc = popen.return_value
+            proc.pid = 12345
+            proc.communicate.side_effect = [subprocess.TimeoutExpired(cmd, 1), ("", "")]
+            with self.assertRaises(subprocess.TimeoutExpired):
+                AS.spawn_backend(cmd, 1)
+            self.assertEqual(popen.call_args.kwargs["creationflags"], 512)
+            self.assertNotIn("start_new_session", popen.call_args.kwargs)
+            self.assertEqual(taskkill.call_args.args[0], ["taskkill", "/T", "/F", "/PID", "12345"])
+            proc.kill.assert_called_once_with()
+
+    @unittest.skipUnless(AS.WINDOWS, "requires Windows process-tree cleanup")
+    def test_windows_timeout_terminates_backend_and_child(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parent_pid = Path(tmp) / "parent.pid"
+            child_pid = Path(tmp) / "child.pid"
+            child = "import os, sys, time; from pathlib import Path; Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(20)"
+            parent = textwrap.dedent('''
+                import os, subprocess, sys, time
+                from pathlib import Path
+                Path(sys.argv[1]).write_text(str(os.getpid()))
+                subprocess.Popen([sys.executable, "-B", "-c", sys.argv[3], sys.argv[2]])
+                time.sleep(20)
+            ''')
+            with self.assertRaises(subprocess.TimeoutExpired):
+                AS.spawn_backend([sys.executable, "-B", "-c", parent, str(parent_pid), str(child_pid), child], 2)
+            for pid_file in (parent_pid, child_pid):
+                pid = pid_file.read_text(encoding="ascii")
+                with self.subTest(pid=pid):
+                    result = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                                            capture_output=True, check=True, timeout=10)
+                    self.assertNotIn(f',"{pid}",'.encode("ascii"), result.stdout)
 
 
 class Read(Base):
@@ -370,7 +428,7 @@ class Output(Base):
         failure = AS.backend_failure("dsh", "session selector matched 2 logs: session-111, session-222")
         self.assertEqual(failure["code"], "SESSION_AMBIGUOUS")
         self.assertEqual([r["session_id"] for r in AS.ambiguity_candidates("dsh", failure, a)], ["session-111", "session-222"])
-        source = (HERE.parent / "scripts" / "agent_sessions.py").read_text()
+        source = (HERE.parent / "scripts" / "agent_sessions.py").read_text(encoding="utf-8")
         for forbidden in ('sys.exit("', 'sys.exit(f"', 'LookupError(json.dumps'):
             self.assertNotIn(forbidden, source)
 
@@ -388,6 +446,17 @@ class Skill(unittest.TestCase):
         (self.repo / "README.md").write_text("# readme\n")
         (self.repo / "scripts" / "agent_sessions.py").write_text("#!/usr/bin/env python3\n")
         (self.repo / "backends" / "dsh" / "sessions.py").write_text("# backend\n")
+        self.link_mode = "symlink"
+        if AS.WINDOWS:
+            probe = self.base / "symlink-probe"
+            try:
+                probe.symlink_to(self.repo, target_is_directory=True)
+            except OSError as err:
+                if not AS.windows_symlink_unavailable(err):
+                    raise
+                self.link_mode = "copy"
+            else:
+                probe.unlink()
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -409,13 +478,14 @@ class Skill(unittest.TestCase):
         self.assertEqual((code, out["status"], out["skill_name"], stderr), (0, "ok", "agent-sessions", ""))
         by_p = {r["platform"]: r for r in out["platforms"]}
         for p in ("claude-code", "codex", "agy"):
-            self.assertEqual((by_p[p]["action"], by_p[p]["mode"], by_p[p]["installed"]), ("installed", "symlink", True))
-            self.assertTrue(Path(by_p[p]["path"]).is_symlink())
+            self.assertEqual((by_p[p]["action"], by_p[p]["mode"], by_p[p]["installed"]), ("installed", self.link_mode, True))
+            self.assertEqual(Path(by_p[p]["path"]).is_symlink(), self.link_mode == "symlink")
         for p in ("dsh", "trae"):
             self.assertEqual((by_p[p]["action"], by_p[p]["installed"]), ("skipped", False))
             self.assertFalse(Path(by_p[p]["path"]).exists())
         self.assertEqual((out["bin"]["action"], out["bin"]["installed"], out["bin"]["in_path"]), ("installed", True, True))
-        self.assertEqual(out["warnings"], [])
+        self.assertEqual(out["bin"]["mode"], "cmd" if AS.WINDOWS else "symlink")
+        self.assertEqual([w["code"] for w in out["warnings"]], ["SKILL_SYMLINK_FALLBACK"] * 3 if self.link_mode == "copy" else [])
 
         # Re-running is idempotent
         code2, stdout2, _ = self.invoke(["skill", "install", "--json"])
@@ -453,7 +523,7 @@ class Skill(unittest.TestCase):
         by_p = {r["platform"]: r for r in out["platforms"]}
         self.assertEqual((by_p["claude-code"]["mode"], by_p["claude-code"]["action"]), ("source", "unchanged"))
         self.assertFalse(src_in_claude.is_symlink())
-        self.assertEqual((by_p["codex"]["mode"], by_p["codex"]["action"]), ("symlink", "installed"))
+        self.assertEqual((by_p["codex"]["mode"], by_p["codex"]["action"]), (self.link_mode, "installed"))
         # Uninstall never deletes the active source directory
         code_u, stdout_u, _ = self.invoke(["skill", "uninstall", "--json"])
         out_u = json.loads(stdout_u)
@@ -470,8 +540,12 @@ class Skill(unittest.TestCase):
         self.assertEqual((by_p["agy"]["action"], by_p["agy"]["mode"]), ("installed", "copy"))
         self.assertTrue((Path(by_p["agy"]["path"]) / "backends" / "dsh" / "sessions.py").is_file())
         # In --copy mode, bin points to the copied skill script so temp checkouts can be deleted
-        self.assertEqual(Path(out["bin"]["path"]).resolve(), (Path(by_p["agy"]["path"]) / "scripts" / "agent_sessions.py").resolve())
+        path = Path(out["bin"]["path"])
+        bin_target = AS.windows_launcher_target(path) if AS.WINDOWS else path.resolve()
+        self.assertEqual(bin_target.resolve(), (Path(by_p["agy"]["path"]) / "scripts" / "agent_sessions.py").resolve())
         self.assertEqual({w["code"] for w in out["warnings"]}, {"NO_CLIENTS_DETECTED", "BIN_NOT_IN_PATH"})
+        path_warning = next(w["message"] for w in out["warnings"] if w["code"] == "BIN_NOT_IN_PATH")
+        self.assertIn("$env:Path = " if AS.WINDOWS else "export PATH=", path_warning)
 
         # Switching from --copy to symlink without --force reports conflict, then --force updates it
         code_c, stdout_c, _ = self.invoke(["skill", "install", "-p", "agy", "--no-bin", "--json"])
@@ -481,7 +555,7 @@ class Skill(unittest.TestCase):
 
         code_f, stdout_f, _ = self.invoke(["skill", "install", "-p", "agy", "--no-bin", "--force", "--json"])
         out_f = json.loads(stdout_f)
-        self.assertEqual((code_f, out_f["platforms"][0]["action"], out_f["platforms"][0]["mode"]), (0, "updated", "symlink"))
+        self.assertEqual((code_f, out_f["platforms"][0]["action"], out_f["platforms"][0]["mode"]), (0, "updated", self.link_mode))
 
         # Unrelated non-skill directory is never deleted even with --force
         unrelated = self.home / ".trae" / "skills" / "agent-sessions"
@@ -491,6 +565,89 @@ class Skill(unittest.TestCase):
         out_u = json.loads(stdout_u)
         self.assertEqual((code_u, out_u["error"]["code"]), (1, "SKILL_CONFLICT"))
         self.assertTrue((unrelated / "keep.txt").is_file())
+
+    def test_windows_symlink_permission_fallback_and_other_errors(self):
+        privilege_error = OSError("symlink privilege not held")
+        privilege_error.winerror = 1314
+        for platform, exc in (("codex", PermissionError("access denied")), ("agy", privilege_error),
+                              ("claude-code", OSError(errno.ENOSPC, "disk full"))):
+            with self.subTest(platform=platform), patch.object(AS, "WINDOWS", True), \
+                 patch.object(Path, "symlink_to", autospec=True, side_effect=exc) as symlink:
+                code, stdout, stderr = self.invoke(["skill", "install", "-p", platform, "--no-bin", "--json"])
+                out = json.loads(stdout)
+                self.assertTrue(symlink.call_args.kwargs["target_is_directory"])
+                self.assertEqual(stderr, "")
+                if isinstance(exc, PermissionError) or exc is privilege_error:
+                    self.assertEqual((code, out["platforms"][0]["mode"]), (0, "copy"))
+                    self.assertEqual([w["code"] for w in out["warnings"]], ["SKILL_SYMLINK_FALLBACK"])
+                    self.assertIn(str(exc), out["warnings"][0]["message"])
+                    self.assertTrue((Path(out["platforms"][0]["path"]) / "SKILL.md").is_file())
+                else:
+                    self.assertEqual((code, out["error"]["code"]), (1, "CLI_INTERNAL_ERROR"))
+                    self.assertIn("disk full", out["error"]["message"])
+
+    def test_windows_launcher_conflict_force_status_and_precise_uninstall(self):
+        with patch.object(AS, "WINDOWS", True):
+            bin_dir = self.home / ".local" / "bin"
+            bin_dir.mkdir(parents=True)
+            launcher = bin_dir / "agent-sessions.cmd"
+            launcher.write_bytes(b"@echo user launcher\r\n")
+            args = ["-p", "codex", "--json"]
+
+            for argv in (["skill", "status"], ["skill", "uninstall"], ["skill", "install", "--copy"]):
+                code, stdout, _ = self.invoke([*argv, *args])
+                self.assertEqual((code, json.loads(stdout)["bin"]["action"]), (1, "conflict"))
+                self.assertEqual(launcher.read_bytes(), b"@echo user launcher\r\n")
+
+            foreign = self.base / "other" / "scripts" / "agent_sessions.py"
+            foreign.parent.mkdir(parents=True)
+            foreign.touch()
+            AS.write_windows_launcher(launcher, foreign)
+            code, stdout, _ = self.invoke(["skill", "uninstall", *args])
+            self.assertEqual((code, json.loads(stdout)["bin"]["action"]), (1, "conflict"))
+            self.assertEqual(AS.windows_launcher_target(launcher), foreign)
+
+            code, stdout, _ = self.invoke(["skill", "install", "--copy", "--force", *args])
+            out = json.loads(stdout)
+            copy_script = Path(out["platforms"][0]["path"]) / "scripts" / "agent_sessions.py"
+            self.assertEqual((code, out["bin"]["mode"], out["bin"]["action"]), (0, "cmd", "updated"))
+            self.assertEqual(AS.windows_launcher_target(launcher), copy_script)
+            self.assertIn(AS.CMD_MARKER, launcher.read_text(encoding="utf-8"))
+
+            # The launcher is global even when status is filtered to another client.
+            code, stdout, _ = self.invoke(["skill", "status", "-p", "agy", "--json"])
+            self.assertEqual((code, json.loads(stdout)["bin"]["source"]), (0, str(copy_script)))
+
+            code, stdout, _ = self.invoke(["skill", "uninstall", "--no-bin", *args])
+            self.assertEqual((code, json.loads(stdout)["bin"]), (0, None))
+            self.assertTrue(launcher.is_file())
+            self.assertFalse(copy_script.exists())
+            code, stdout, _ = self.invoke(["skill", "status", *args])
+            self.assertEqual((code, json.loads(stdout)["bin"]["action"]), (0, "not_installed"))
+
+            code, stdout, _ = self.invoke(["skill", "uninstall", *args])
+            self.assertEqual((code, json.loads(stdout)["bin"]["action"]), (0, "removed"))
+            self.assertFalse(launcher.exists())
+            self.assertTrue((self.repo / "SKILL.md").is_file())
+
+    @unittest.skipUnless(AS.WINDOWS, "requires executing a real Windows .cmd launcher")
+    def test_windows_launcher_executes_help_and_forwards_chinese_with_exit_code(self):
+        self.home = self.base / "测试 Home %VARIABLE%!&"
+        shutil.copy2(AS.__file__, self.repo / "scripts" / "agent_sessions.py")
+        bin_dir = self.base / "test bin"
+        args = ["-p", "codex", "--bin-dir", str(bin_dir), "--json"]
+        code, stdout, _ = self.invoke(["skill", "install", "--copy", *args])
+        self.assertEqual(code, 0, stdout)
+        launcher = json.loads(stdout)["bin"]["path"]
+        options = {"capture_output": True, "encoding": "utf-8", "timeout": 10}
+        help_result = subprocess.run([launcher, "--help"], **options)
+        self.assertEqual(help_result.returncode, 0, help_result.stderr)
+        self.assertIn("usage: agent-sessions", help_result.stdout)
+        result = subprocess.run([launcher, "skill", "install", "--name", "中文 名称", "--json"], **options)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("中文 名称", json.loads(result.stdout)["error"]["message"])
+        code, stdout, _ = self.invoke(["skill", "uninstall", *args])
+        self.assertEqual((code, json.loads(stdout)["bin"]["action"]), (0, "removed"))
 
     def test_typos_and_validation_errors(self):
         for argv, code, expected_next in (

@@ -13,14 +13,28 @@ import re
 import shutil
 import subprocess
 import sys
-from zoneinfo import ZoneInfo
 
 try:
     from compression import zstd
 except ImportError:  # Python 3.10–3.13 use the existing zstd command.
     zstd = None
 
-TZ = ZoneInfo("Asia/Shanghai")
+
+def shanghai_timezone():
+    try:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            return ZoneInfo("Asia/Shanghai")
+        except ZoneInfoNotFoundError:
+            pass
+    except ImportError:
+        pass
+    return dt.timezone(dt.timedelta(hours=8))
+
+
+TZ = shanghai_timezone()
+ZSTD_REQUIRED = "zstd is required on PATH (macOS: brew install zstd; Windows: winget install Meta.Zstandard)"
 TYPES = {"session", "session/title", "user/message", "assistant/message"}
 TYPE_PREFIX = re.compile(r'^\s*\{\s*"type"\s*:\s*"([^\"]+)"')
 NOISE_PREFIXES = (
@@ -77,8 +91,11 @@ def redact(text):
 
 
 def cli_lines(path):
-    proc = subprocess.Popen(["zstd", "-dc", str(path)], stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, encoding="utf-8")
+    try:
+        proc = subprocess.Popen(["zstd", "-dc", str(path)], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, encoding="utf-8")
+    except FileNotFoundError:
+        raise ValueError(ZSTD_REQUIRED) from None
     try:
         yield from proc.stdout
         stderr = proc.stderr.read()
@@ -161,14 +178,17 @@ def parse_session(path, lines, *, keep_text=True):
             "_activity": activity if activity is not None else path.stat().st_mtime, "_messages": messages}
 
 
-def load_session(path, *, keep_text=True, bulk=False):
-    if bulk and zstd is not None:
+def load_session(path, *, keep_text=True):
+    if zstd is not None:
         try:
             with zstd.open(path, "rt", encoding="utf-8") as lines:
                 return parse_session(path, lines, keep_text=keep_text)
-        except (EOFError, OSError, ValueError, zstd.ZstdError):
-            # Replay failures through the original reader to preserve its diagnostics.
-            pass
+        except (EOFError, OSError, ValueError, zstd.ZstdError) as exc:
+            # Replay failures through the original reader when available to preserve its diagnostics.
+            if not shutil.which("zstd"):
+                if isinstance(exc, (EOFError, zstd.ZstdError)):
+                    raise ValueError(f"Cannot decompress session: {exc}") from exc
+                raise
     with closing(cli_lines(path)) as lines:
         return parse_session(path, lines, keep_text=keep_text)
 
@@ -187,7 +207,7 @@ def selected_message(message, max_chars):
 
 def scan_one(path, *, query, include_derived):
     try:
-        record = load_session(path, keep_text=query is not None, bulk=True)
+        record = load_session(path, keep_text=query is not None)
         if query is not None and record["user_messages"] and (include_derived or not record["derived"]):
             record["_messages"] = [m for m in record["_messages"] if query in m["text"].casefold()]
         else:
@@ -304,8 +324,8 @@ def run(args):
     root = args.root.expanduser().resolve()
     if not root.is_dir():
         raise ValueError(f"session root does not exist: {root}")
-    if not shutil.which("zstd"):
-        raise ValueError("zstd is required on PATH; no dependency was installed")
+    if zstd is None and not shutil.which("zstd"):
+        raise ValueError(ZSTD_REQUIRED)
     paths = sorted(root.glob("*/*/session.v4.jsonl.zstd"))
     if args.command == "read":
         exact = [p for p in paths if p.parent.name == args.session]
@@ -383,6 +403,9 @@ def run(args):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     try:
         out, code = run(parser().parse_args())
     except (OSError, ValueError, UnicodeError) as exc:

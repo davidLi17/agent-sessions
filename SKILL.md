@@ -13,15 +13,17 @@ description: 跨 DSH（DeepSeek Harness）、Codex、Claude Code、TRAE CLI、Ag
 
 ## 命令
 
-只读、不联网、不写缓存。命令在 PATH 上时直接用 `agent-sessions`，否则用本目录下的 `scripts/agent_sessions.py`。
+会话查询只读、不联网、不写缓存。命令在 PATH 上时直接用 `agent-sessions`。也可在本目录运行 `python -B scripts/agent_sessions.py`，macOS / Linux 可使用 `python3`。
 
 ```bash
 agent-sessions read <会话ID>            # 自动识别平台；默认读前 4 条和后 8 条
 agent-sessions search "<关键词>"        # 五个平台并发全量搜索，按最近活跃排序
 agent-sessions list --limit 10          # 五个平台最近的会话
 agent-sessions doctor                   # 检查各平台数据目录和后端脚本
-agent-sessions skill install            # 把本 Skill 装到本机已有的客户端并链接命令（另有 status / uninstall）
+agent-sessions skill install            # 给已检测到的客户端安装本 Skill，并创建命令入口（另有 status / uninstall）
 ```
+
+Windows 在仓库目录执行 `python -B scripts/agent_sessions.py skill install`。安装器会创建 `~/.local/bin/agent-sessions.cmd`。系统禁止目录符号链接时，会自动复制 Skill 并给出提示。在 PowerShell 执行 `$env:Path = "$env:USERPROFILE\.local\bin;" + $env:Path` 可在当前终端启用命令。永久启用时，把该目录加入 Windows 用户 `Path` 后重开终端。卸载复制安装时，从仓库目录运行 `python -B scripts/agent_sessions.py skill uninstall`。
 
 在终端里默认输出可读文本，被程序调用时默认输出 JSON；`--text` / `--json` 可强制指定。
 
@@ -83,10 +85,12 @@ JSON 模式下 stdout 只有一个 JSON 文档，成功和失败都带 `schema_v
 
 | 平台 | 后端脚本 | 默认数据目录 |
 |-|-|-|
-| dsh | `backends/dsh/sessions.py` | `~/.dsh/sessions`（需要 `zstd`） |
+| dsh | `backends/dsh/sessions.py` | `~/.dsh/sessions` |
 | codex | `backends/codex/sessions.py` | `~/.codex` |
 | claude-code | `backends/claude-code/sessions.py` | `~/.claude/projects` |
 | trae | `backends/trae/sessions.py` | `~/.trae/cli` |
 | agy | `backends/agy/sessions.py` | `~/.gemini/antigravity`、`~/.gemini/antigravity-cli` |
+
+需要 Python 3.10+。支持内置解压的 DSH 和 Codex 后端在 Python 3.14+ 优先使用标准库 `compression.zstd` 读取压缩历史。在 Python 3.10–3.13 或使用旧版后端时，读取压缩历史需要在 PATH 上提供 `zstd` 命令。macOS 可运行 `brew install zstd`，Windows 可运行 `winget install Meta.Zstandard`。
 
 单个后端超时默认 180 秒，可用环境变量 `AGENT_SESSIONS_TIMEOUT` 调整；`AGENT_SESSIONS_BACKENDS` 可指定其他后端目录。改动后跑 `python3 -B -m unittest discover -s tests -v`。
