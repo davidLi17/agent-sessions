@@ -7,13 +7,14 @@
 - **ID 自动识别平台**：`agent-sessions read 2876e311` 会并发去五个平台找，不用先说它是哪家的。
 - **五端并发全量搜索**：结果按最近活跃排序，每条带命中片段和可直接执行的 `read` 命令。
 - **对 Agent 友好的报错**：每个错误都有稳定错误码、退出码和一条参数已填好的下一步命令；拼错子命令时直接给回改好的原命令。
+- **够快**：五个平台并发查询，DSH 压缩日志多进程并行解压。600 多个 DSH 会话加 600 多个 Codex 会话的规模下，`list` 约 2 秒，全量 `search` 约 4 秒。
 - **纯 Python 标准库**：只读、不联网、不写缓存。
 
 > 也是一个 Skill：整个目录放进 `~/.claude/skills/`（或 Codex、Antigravity 的 skills 目录），Agent 就会在“找之前聊过的”“读一下这个会话”这类请求时自动使用。
 
 ## 安装
 
-需要 Python 3.10+；读取 DSH 历史还需要 `zstd`（`brew install zstd`）。
+需要 Python 3.10+。读取 DSH 历史时，Python 3.14+ 直接用标准库解压，速度最快；更低版本需要 `zstd` 命令（`brew install zstd`）。
 
 ```bash
 git clone https://github.com/davidLi17/agent-sessions
