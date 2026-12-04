@@ -50,7 +50,7 @@ JSON 模式下 stdout 只有一个 JSON 文档，成功和失败都带 `schema_v
 | 错误码 | 退出码 | 触发场景 |
 |-|-|-|
 | CLI_ARGS_MISSING | 2 | 缺子命令、关键词或会话 ID |
-| CLI_PARSE_ERROR | 2 | 未知命令或选项；拼写相近时附 `details.suggestion`，`next_command` 直接给出改好的原命令 |
+| CLI_PARSE_ERROR | 2 | 未知命令或选项；`details.suggestions` 列出相近候选、相似度和改好的命令。只有一个候选明显胜出时才附 `details.suggestion`，`next_command` 直接给出改好的原命令；拿不准时 `next_command` 指向 `--help`，由调用方从候选里挑 |
 | CLI_INPUT_ERROR | 2 | 日期、数值、平台无效；`details.argument` 指明参数 |
 | READ_OPTION_UNSUPPORTED | 2 | 平台不支持该读取选项；附 `supported_platforms` |
 | READ_OUT_OF_RANGE | 2 | 分页、序号或字符位置超出范围 |

@@ -1183,6 +1183,25 @@ def collect_choices(parser: argparse.ArgumentParser, tokens: list[str]) -> list[
     return out
 
 
+# A typo is auto-corrected only when one candidate is both close and clearly ahead of the runner-up;
+# otherwise every close candidate is listed and the caller picks.
+SUGGEST_MIN_SCORE = 0.8
+SUGGEST_MIN_LEAD = 0.1
+
+
+def rank_suggestions(token: str, choices: list[str]) -> list[tuple[str, float]]:
+    # Options only correct to options and subcommands only to subcommands.
+    pool = {c for c in choices if c.startswith("-") == token.startswith("-")}
+    close = difflib.get_close_matches(token, pool, n=3)
+    return [(c, round(difflib.SequenceMatcher(None, token, c).ratio(), 2)) for c in close]
+
+
+def confident(ranked: list[tuple[str, float]]) -> bool:
+    if not ranked or ranked[0][1] < SUGGEST_MIN_SCORE:
+        return False
+    return len(ranked) == 1 or ranked[0][1] - ranked[1][1] >= SUGGEST_MIN_LEAD
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message):
         missing = "the following arguments are required" in message
@@ -1206,17 +1225,31 @@ class Parser(argparse.ArgumentParser):
             if bad:
                 token = next(g for g in bad.groups() if g)
                 argv = getattr(Parser, "_argv", None) or sub
-                choices = collect_choices(self, list(argv))
-                suggestion = difflib.get_close_matches(token, choices, n=1)
-                if suggestion:
-                    details["suggestion"] = suggestion[0]
-                    if argv and token in argv:
-                        # Typo with a close match: hand back the caller's own command, corrected.
-                        command = public_command([suggestion[0] if t == token else t for t in argv])
-                        raise CliError(code, message, hint=f"Did you mean `{suggestion[0]}`? Run `{command}`.",
+                ranked = rank_suggestions(token, collect_choices(self, list(argv)))
+                fixable = bool(argv) and token in argv
+
+                as_json = argparse.Namespace(json="--json" in argv)
+
+                def corrected(value):
+                    return public_command([value if t == token else t for t in argv], as_json)
+
+                if ranked:
+                    details["suggestions"] = [{"value": v, "score": s, **({"command": corrected(v)} if fixable else {})}
+                                              for v, s in ranked]
+                if confident(ranked):
+                    best = ranked[0][0]
+                    details["suggestion"] = best
+                    if fixable:
+                        # One clear winner: hand back the caller's own command, corrected.
+                        command = corrected(best)
+                        raise CliError(code, message, hint=f"Did you mean `{best}`? Run `{command}`.",
                                        next_command=command, details=details, exit_code=2)
-                    else:
-                        command = public_command([suggestion[0], "--help"] if not suggestion[0].startswith("-") else [*sub, "--help"])
+                    command = public_command([best, "--help"] if not best.startswith("-") else [*sub, "--help"])
+                elif ranked:
+                    # Several close guesses: list them and point at --help instead of betting on one.
+                    picks = ", ".join(f"`{corrected(v) if fixable else v}`" for v, _ in ranked)
+                    raise CliError(code, message, hint=f"Not sure what `{token}` meant. Candidates: {picks}; or see `{command}`.",
+                                   next_command=command, details=details, exit_code=2)
         raise CliError(code, message, next_command=command, details=details, exit_code=2)
 
 
