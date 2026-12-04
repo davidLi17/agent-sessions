@@ -16,7 +16,9 @@
 
 ## 安装
 
-需要 Python 3.10+。读取 DSH 历史时，Python 3.14+ 直接用标准库解压，速度最快；更低版本需要 `zstd` 命令（`brew install zstd`）。
+需要 Python 3.10+。支持内置解压的 DSH 和 Codex 后端在 Python 3.14+ 优先使用标准库 `compression.zstd` 读取压缩历史。在 Python 3.10–3.13 或使用旧版后端时，读取压缩历史需要在 PATH 上提供 `zstd` 命令。macOS 可运行 `brew install zstd`，Windows 可运行 `winget install Meta.Zstandard`。
+
+### macOS / Linux
 
 ```bash
 git clone https://github.com/davidLi17/agent-sessions
@@ -26,14 +28,28 @@ agent-sessions doctor
 
 `skill install` 会自动检测本机已有的客户端目录（DSH、Codex、Claude Code、TRAE CLI、Antigravity），把 Skill 软链过去，同时把命令链到 `~/.local/bin/agent-sessions`。
 
-后续新装了其他客户端，或需要查看、管理 Skill：
+### Windows（PowerShell）
+
+```powershell
+git clone https://github.com/davidLi17/agent-sessions
+Set-Location agent-sessions
+python -B scripts/agent_sessions.py skill install
+$env:Path = "$env:USERPROFILE\.local\bin;" + $env:Path
+agent-sessions doctor
+```
+
+Windows 安装器会生成 `~/.local/bin/agent-sessions.cmd`。系统禁止创建目录符号链接时，安装器会自动复制 Skill 并给出提示。上面的 PATH 命令对当前 PowerShell 生效。要永久启用，将 `%USERPROFILE%\.local\bin` 加入 Windows 用户 `Path`，再打开新终端。指定了 `--bin-dir` 时，使用安装提示显示的目录。
+
+### 管理安装
 
 ```bash
 agent-sessions skill install                # 自动为本机已有的客户端补齐 Skill
 agent-sessions skill install -p codex,agy   # 只装到指定客户端（加 --all 为全部五个客户端创建目录）
 agent-sessions skill status                 # 查看各客户端与命令入口的安装状态
-agent-sessions skill uninstall              # 移除已安装的软链或副本
+agent-sessions skill uninstall              # 移除已安装的 Skill 和命令入口
 ```
+
+从仓库目录运行 `python -B scripts/agent_sessions.py skill uninstall` 可卸载由 `--copy` 或 Windows 权限降级创建的副本。
 
 ## 用法
 

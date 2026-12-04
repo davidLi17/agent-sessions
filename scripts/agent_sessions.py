@@ -18,11 +18,13 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HOME = Path.home()
+WINDOWS = os.name == "nt"
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 # Backends bundled next to this file (repo layout: <root>/scripts/agent_sessions.py + <root>/backends/<name>/sessions.py)
 # win over the per-platform skills installed under ~/.codex or ~/.agents. AGENT_SESSIONS_BACKENDS overrides both.
@@ -330,15 +332,34 @@ def run_backend(name: str, argv: list[str]) -> dict:
 
 def spawn_backend(cmd: list[str], timeout: int) -> subprocess.CompletedProcess:
     """subprocess.run, but in its own process group so a timeout also ends the backend's workers."""
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            encoding="utf-8", errors="replace", env=env, **group)
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            proc.kill()
-        proc.communicate()
+        if WINDOWS:
+            try:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                # A surviving descendant may still hold an inherited pipe open.
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                proc.kill()
+            proc.communicate()
         raise
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
@@ -834,6 +855,14 @@ def cmd_read(a):
 
 
 # ---------------------------------------------------------------- skill management
+CMD_MARKER = ":: managed-by: agent-sessions"
+FALLBACK_MARKER = ".agent-sessions-symlink-fallback"
+
+
+def windows_symlink_unavailable(exc: OSError) -> bool:
+    return WINDOWS and (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (1314, 1, 5))
+
+
 def same_resolved(path: Path, expected: Path) -> bool:
     try:
         return path.resolve(strict=True) == expected.resolve(strict=True)
@@ -909,13 +938,69 @@ def inspect_skill_target(platform: str, skill_name: str, src_root: Path) -> dict
             "reason": "non-agent-sessions path already exists"}
 
 
-def inspect_bin_target(bin_dir: Path, src_script: Path) -> dict:
-    bin_path = bin_dir / "agent-sessions"
+def windows_launcher_target(path: Path) -> Path | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return None
+    if CMD_MARKER in lines:
+        for line in lines:
+            match = re.fullmatch(r'"[^"\r\n]+" -B "([^"\r\n]+)" %\*', line)
+            if match:
+                target = Path(match[1].replace("%%", "%"))
+                if target.is_absolute():
+                    return target
+    return None
+
+
+def write_windows_launcher(path: Path, script: Path):
+    python = sys.executable.replace("%", "%%")
+    script_arg = str(script).replace("%", "%%")
+    lines = ["@echo off", CMD_MARKER, "setlocal DisableDelayedExpansion", 'set "PYTHONUTF8=1"']
+    command = f'"{python}" -B "{script_arg}" %*'
+    if not command.isascii():
+        # cmd reads batch files using the console code page. Restore it for the caller.
+        lines.extend(['set "AGENT_SESSIONS_CODEPAGE="',
+                      '''for /f "tokens=2 delims=:" %%P in ('chcp') do set "AGENT_SESSIONS_CODEPAGE=%%P"''',
+                      "chcp 65001 >nul", command,
+                      "if defined AGENT_SESSIONS_CODEPAGE call :restore_codepage %errorlevel%",
+                      "exit /b %errorlevel%", ":restore_codepage",
+                      "chcp %AGENT_SESSIONS_CODEPAGE% >nul", "exit /b %1"])
+    else:
+        lines.extend([command, "exit /b %errorlevel%"])
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\r\n", dir=path.parent,
+                                         delete=False) as temp:
+            temp_path = Path(temp.name)
+            temp.write("\n".join(lines) + "\n")
+        temp_path.replace(path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def inspect_bin_target(bin_dir: Path, src_script: Path, copy_dirs=()) -> dict:
+    bin_path = bin_dir / ("agent-sessions.cmd" if WINDOWS else "agent-sessions")
     path_entries = [Path(p).expanduser() for p in os.environ.get("PATH", "").split(os.pathsep) if p]
     in_path = any(p == bin_dir or same_resolved(p, bin_dir) for p in path_entries)
     base = {"path": str(bin_path), "bin_dir": str(bin_dir), "in_path": in_path}
     if not os.path.lexists(bin_path):
         return {**base, "ok": True, "installed": False, "mode": None, "action": "not_installed"}
+    if WINDOWS:
+        target = windows_launcher_target(bin_path)
+        if target is not None:
+            if same_resolved(target, src_script) or any(
+                is_managed_skill_dir(root) and same_resolved(target, root / "scripts" / "agent_sessions.py")
+                for root in copy_dirs
+            ):
+                return {**base, "ok": True, "installed": True, "mode": "cmd", "action": "installed", "source": str(target)}
+            if any(not os.path.lexists(root) and target == root / "scripts" / "agent_sessions.py" for root in copy_dirs):
+                return {**base, "ok": True, "installed": False, "mode": "cmd", "action": "not_installed", "source": str(target)}
+        return {**base, "ok": False, "installed": False, "mode": "conflict", "action": "conflict",
+                "reason": "existing launcher does not belong to this source or an installed skill copy"}
     if not bin_path.is_symlink() and same_resolved(bin_path, src_script):
         return {**base, "ok": True, "installed": True, "mode": "source", "action": "installed", "source": str(src_script)}
     if bin_path.is_symlink():
@@ -941,6 +1026,7 @@ def cmd_skill(a):
     src_root = SKILL_ROOT.resolve()
     skill_name = resolve_skill_name(getattr(a, "name", None), src_root)
     src_script = src_root / "scripts" / "agent_sessions.py"
+    copy_dirs = [HOME / cfg["skills_dir"] / skill_name for cfg in SKILL_TARGETS.values()] if WINDOWS else ()
     bin_dir = Path(a.bin_dir).expanduser() if getattr(a, "bin_dir", None) else HOME / ".local" / "bin"
     no_bin = getattr(a, "no_bin", False)
     force = getattr(a, "force", False)
@@ -949,7 +1035,7 @@ def cmd_skill(a):
 
     if action == "status":
         rows = [inspect_skill_target(n, skill_name, src_root) for n in names]
-        bin_row = inspect_bin_target(bin_dir, src_script)
+        bin_row = inspect_bin_target(bin_dir, src_script, copy_dirs)
         conflicts = [r["path"] for r in rows if not r["ok"]] + ([] if bin_row["ok"] else [bin_row["path"]])
         out = {"command": "skill", "action": "status", "skill_name": skill_name, "source": str(src_root),
                "platforms": rows, "bin": bin_row, "conflicts": conflicts,
@@ -961,6 +1047,7 @@ def cmd_skill(a):
         return out
 
     if action == "uninstall":
+        cur_bin = inspect_bin_target(bin_dir, src_script, copy_dirs) if WINDOWS and not no_bin else None
         rows = []
         for n in names:
             cur = inspect_skill_target(n, skill_name, src_root)
@@ -979,13 +1066,14 @@ def cmd_skill(a):
                 rows.append(cur)
         bin_row = None
         if not no_bin:
-            cur_bin = inspect_bin_target(bin_dir, src_script)
+            cur_bin = cur_bin or inspect_bin_target(bin_dir, src_script)
             bp = Path(cur_bin["path"])
             if not os.path.lexists(bp):
                 bin_row = {**cur_bin, "action": "not_installed"}
             elif cur_bin["mode"] == "source":
                 bin_row = {**cur_bin, "action": "kept_source"}
-            elif bp.is_symlink() and (cur_bin["mode"] == "symlink" or str(os.readlink(bp)).endswith("agent_sessions.py")):
+            elif cur_bin["mode"] == "cmd" or (not WINDOWS and bp.is_symlink() and
+                    (cur_bin["mode"] == "symlink" or str(os.readlink(bp)).endswith("agent_sessions.py"))):
                 bp.unlink()
                 bin_row = {**cur_bin, "ok": True, "installed": False, "mode": None, "action": "removed"}
             else:
@@ -1016,6 +1104,10 @@ def cmd_skill(a):
         if cur["mode"] == "symlink" and not copy_mode:
             rows.append({**cur, "action": "unchanged"})
             continue
+        if WINDOWS and cur["mode"] == "copy" and not force and (target / FALLBACK_MARKER).is_file():
+            first_copy_dir = first_copy_dir or target
+            rows.append({**cur, "action": "unchanged"})
+            continue
         if os.path.lexists(target):
             if not force:
                 reason = cur.get("reason") or f"existing {cur['mode']} installation; pass --force to replace"
@@ -1033,24 +1125,45 @@ def cmd_skill(a):
         else:
             act = "installed"
         target.parent.mkdir(parents=True, exist_ok=True)
-        if copy_mode:
+        fallback = False
+        if not copy_mode:
+            try:
+                target.symlink_to(src_root, target_is_directory=True)
+            except OSError as err:
+                if not windows_symlink_unavailable(err):
+                    raise
+                fallback = True
+                warnings.append({"code": "SKILL_SYMLINK_FALLBACK",
+                                 "message": f"Could not create directory symlink for {n} ({err}); installing a copy at {target}"})
+        if copy_mode or fallback:
             copy_skill_tree(src_root, target)
+            if fallback:
+                (target / FALLBACK_MARKER).touch()
             first_copy_dir = first_copy_dir or target
             rows.append({"platform": n, "detected": cur["detected"], "ok": True, "installed": True,
                          "mode": "copy", "action": act, "path": str(target), "source": str(src_root)})
         else:
-            target.symlink_to(src_root)
             rows.append({"platform": n, "detected": cur["detected"], "ok": True, "installed": True,
                          "mode": "symlink", "action": act, "path": str(target), "source": str(src_root)})
 
     bin_row = None
     if not no_bin:
-        bin_src = (first_copy_dir / "scripts" / "agent_sessions.py") if (copy_mode and first_copy_dir) else src_script
-        if bin_src.is_file():
+        bin_src = first_copy_dir / "scripts" / "agent_sessions.py" if first_copy_dir else src_script
+        if not WINDOWS and bin_src.is_file():
             bin_src.chmod(bin_src.stat().st_mode | 0o111)
-        cur_bin = inspect_bin_target(bin_dir, bin_src)
+        cur_bin = inspect_bin_target(bin_dir, src_script if WINDOWS else bin_src, copy_dirs)
         bp = Path(cur_bin["path"])
-        if cur_bin["mode"] in ("source", "symlink"):
+        if WINDOWS:
+            if cur_bin["installed"] and (not force or same_resolved(Path(cur_bin["source"]), bin_src)):
+                bin_row = {**cur_bin, "action": "unchanged"}
+            elif cur_bin["ok"] or (force and (bp.is_file() or bp.is_symlink())):
+                bin_action = "updated" if os.path.lexists(bp) else "installed"
+                bin_dir.mkdir(parents=True, exist_ok=True)
+                write_windows_launcher(bp, bin_src)
+                bin_row = {**inspect_bin_target(bin_dir, src_script, copy_dirs), "action": bin_action}
+            else:
+                bin_row = cur_bin
+        elif cur_bin["mode"] in ("source", "symlink"):
             bin_row = {**cur_bin, "action": "unchanged"}
         elif os.path.lexists(bp):
             if force and bp.is_symlink():
@@ -1066,8 +1179,14 @@ def cmd_skill(a):
             bp.symlink_to(bin_src)
             bin_row = {**inspect_bin_target(bin_dir, bin_src), "action": "installed"}
         if bin_row["ok"] and not bin_row["in_path"]:
+            if WINDOWS:
+                ps_path = str(bin_dir.resolve()).replace("'", "''")
+                path_hint = (f"run `$env:Path = '{ps_path};' + $env:Path` in PowerShell, "
+                             "or add the directory to your user Path in Windows Environment Variables")
+            else:
+                path_hint = f'add `export PATH="{bin_dir}:$PATH"` to your shell profile'
             warnings.append({"code": "BIN_NOT_IN_PATH",
-                             "message": f"{bin_dir} is not on PATH; add `export PATH=\"{bin_dir}:$PATH\"` to your shell profile"})
+                             "message": f"{bin_dir} is not on PATH; {path_hint}"})
 
     conflicts = [r["path"] for r in rows if not r["ok"]] + ([bin_row["path"]] if bin_row and not bin_row["ok"] else [])
     succeeded = sum(1 for r in rows if r["ok"] and r["installed"]) + (1 if bin_row and bin_row["ok"] and bin_row["installed"] else 0)
@@ -1077,8 +1196,9 @@ def cmd_skill(a):
     force_cmd = public_command(force_tokens, a)
     if conflicts and succeeded == 0:
         nxt = public_command(["skill", "status"], a) if force else force_cmd
+        replacement = "conflicting installations or launchers" if WINDOWS else "existing symlinks"
         hint = ("Remove or back up the conflicting path manually, then re-run."
-                if force else f"Re-run with --force to replace existing symlinks: `{force_cmd}`.")
+                if force else f"Re-run with --force to replace {replacement}: `{force_cmd}`.")
         raise CliError("SKILL_CONFLICT", f"Skill install blocked by existing target: {conflicts[0]}",
                        hint=hint, next_command=nxt,
                        details={"conflicts": conflicts, "platforms": rows, "bin": bin_row}, exit_code=1)
@@ -1109,7 +1229,7 @@ def render_text(out: dict) -> str:
         b = out.get("bin")
         if b:
             mark = "ERR" if not b["ok"] else ("-- " if b["action"] == "not_installed" else "ok ")
-            arrow = f" -> {b['source']}" if b.get("mode") == "symlink" and b.get("source") else ""
+            arrow = f" -> {b['source']}" if b.get("mode") in ("symlink", "cmd") and b.get("source") else ""
             note = f" ({b['reason']})" if b.get("reason") else ""
             lines.append(f"[{mark}] {'bin':12s} {b['action']:13s} {b['path']}{arrow}{note}")
         for w in out.get("warnings", []):
@@ -1313,24 +1433,31 @@ def build_parser() -> argparse.ArgumentParser:
 
     def skill_common(sp):
         common(sp, filters=False)
-        sp.add_argument("--bin-dir", help="CLI symlink directory (default ~/.local/bin)")
+        bin_kind = "launcher" if WINDOWS else "symlink"
+        sp.add_argument("--bin-dir", help=f"CLI {bin_kind} directory (default ~/.local/bin)")
         sp.add_argument("--name", help="installed skill folder name (default: name in SKILL.md)")
 
-    sk_ins = sk_sub.add_parser("install", help="install skill into detected clients and link ~/.local/bin/agent-sessions")
+    install_cli = "create the CLI launcher" if WINDOWS else "link ~/.local/bin/agent-sessions"
+    sk_ins = sk_sub.add_parser("install", help=f"install skill into detected clients and {install_cli}")
     skill_common(sk_ins)
     sk_ins.add_argument("--all", dest="all_platforms", action="store_true",
                         help="install into all 5 clients even when client home directory does not exist yet")
     sk_ins.add_argument("--copy", action="store_true", help="copy files instead of creating symlinks")
-    sk_ins.add_argument("--force", action="store_true", help="replace existing conflicting symlinks or managed copies")
-    sk_ins.add_argument("--no-bin", action="store_true", help="skip linking ~/.local/bin/agent-sessions")
+    replace_help = ("replace conflicting launchers, symlinks or managed copies"
+                    if WINDOWS else "replace existing conflicting symlinks or managed copies")
+    sk_ins.add_argument("--force", action="store_true", help=replace_help)
+    no_bin_help = "skip creating the CLI launcher" if WINDOWS else "skip linking ~/.local/bin/agent-sessions"
+    sk_ins.add_argument("--no-bin", action="store_true", help=no_bin_help)
 
     sk_st = sk_sub.add_parser("status", help="check skill and CLI installation status across clients")
     skill_common(sk_st)
 
-    sk_rm = sk_sub.add_parser("uninstall", help="remove installed skill symlinks/copies and CLI symlink")
+    cli_kind = "launcher" if WINDOWS else "symlink"
+    sk_rm = sk_sub.add_parser("uninstall", help=f"remove installed skill symlinks/copies and CLI {cli_kind}")
     skill_common(sk_rm)
     sk_rm.add_argument("--all", dest="all_platforms", action="store_true", help="check all 5 clients")
-    sk_rm.add_argument("--no-bin", action="store_true", help="keep ~/.local/bin/agent-sessions")
+    no_bin_help = "keep the CLI launcher" if WINDOWS else "keep ~/.local/bin/agent-sessions"
+    sk_rm.add_argument("--no-bin", action="store_true", help=no_bin_help)
     return p
 
 
@@ -1375,4 +1502,11 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     sys.exit(main())
