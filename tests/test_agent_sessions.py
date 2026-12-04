@@ -111,6 +111,15 @@ class Helpers(unittest.TestCase):
         self.assertEqual(AS.split_platform_id("antigravity:abc"), ("agy", "abc"))
         self.assertEqual(AS.split_platform_id("abc:def"), (None, "abc:def"))
 
+    def test_typo_suggestions_only_autocorrect_clear_winners(self):
+        # options only correct to options, subcommands only to subcommands
+        self.assertEqual([v for v, _ in AS.rank_suggestions("--limt", ["--limit", "list"])], ["--limit"])
+        self.assertTrue(AS.confident([("--limit", 0.92)]))
+        self.assertTrue(AS.confident([("--title", 0.92), ("--until", 0.77)]))
+        self.assertFalse(AS.confident([("--tail", 0.8), ("--title", 0.73)]))  # near tie
+        self.assertFalse(AS.confident([("read", 0.67)]))  # too far off
+        self.assertFalse(AS.confident([]))
+
 
 class Read(Base):
     def test_autodetects_platform(self):
@@ -183,6 +192,7 @@ class Output(Base):
             ([], "CLI_ARGS_MISSING", 2),
             (["frob"], "CLI_PARSE_ERROR", 2),
             (["serch"], "CLI_PARSE_ERROR", 2),
+            (["rd", "x"], "CLI_PARSE_ERROR", 2),
             (["list", "--bogus"], "CLI_PARSE_ERROR", 2),
             (["list", "--limt", "2"], "CLI_PARSE_ERROR", 2),
             (["list", "--limit", "abc"], "CLI_PARSE_ERROR", 2),
@@ -223,6 +233,12 @@ class Output(Base):
                 if "serch" in argv:
                     self.assertEqual(out["error"]["details"]["suggestion"], "search")
                     self.assertTrue(out["error"]["next_command"].startswith("agent-sessions search"))
+                if argv[:1] == ["rd"]:
+                    # a weak guess is listed, never auto-applied
+                    self.assertNotIn("suggestion", out["error"]["details"])
+                    self.assertEqual(out["error"]["details"]["suggestions"][0]["value"], "read")
+                    self.assertEqual(out["error"]["details"]["suggestions"][0]["command"], "agent-sessions read x --json")
+                    self.assertEqual(out["error"]["next_command"], "agent-sessions --help --json")
                 if code == "SESSION_AMBIGUOUS":
                     self.assertEqual([c["session_id"] for c in out["error"]["details"]["candidates"]], ["01a1", "01a2"])
         with patch.object(AS, "fan_out", side_effect=AssertionError("validation must precede fan-out")):
