@@ -2,7 +2,7 @@
 """Local Antigravity (AgY) history reader. Standard library only; never writes history or caches."""
 import argparse
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -10,9 +10,22 @@ import re
 import sqlite3
 import sys
 from urllib.parse import unquote, urlparse
-from zoneinfo import ZoneInfo
 
-TZ = ZoneInfo('Asia/Shanghai')
+
+def shanghai_timezone():
+    try:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            return ZoneInfo('Asia/Shanghai')
+        except ZoneInfoNotFoundError:
+            pass
+    except ImportError:
+        pass
+    return timezone(timedelta(hours=8))
+
+
+TZ = shanghai_timezone()
 UUID_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
 USER_REQ_RE = re.compile(r'<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>', re.S)
 META_BLOCK_RE = re.compile(r'<ADDITIONAL_METADATA>(.*?)</ADDITIONAL_METADATA>', re.S)
@@ -900,6 +913,9 @@ def parser():
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='replace')
     try:
         args = parser().parse_args()
         if getattr(args, 'query', None) == '':

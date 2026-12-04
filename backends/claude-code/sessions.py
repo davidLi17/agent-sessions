@@ -270,6 +270,9 @@ def run(args):
             'warnings':warnings, 'partial':bool(warnings)}
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='replace')
     p=argparse.ArgumentParser(description='Search and read local Claude Code sessions (read-only).')
     p.add_argument('--root', default=os.environ.get('CLAUDE_CONFIG_DIR') or '~/.claude')
     sp=p.add_subparsers(dest='command', required=True)

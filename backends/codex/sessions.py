@@ -12,6 +12,11 @@ import sqlite3
 import subprocess
 import sys
 
+try:
+    from compression import zstd
+except ImportError:
+    zstd = None
+
 
 class HistoryError(Exception):
     pass
@@ -376,10 +381,18 @@ def rollout_input(path):
         with path.open('rb') as stream:
             yield stream, lambda: None
         return
+    if zstd is not None:
+        try:
+            with zstd.open(path, 'rb') as stream:
+                yield stream, lambda: None
+        except (EOFError, zstd.ZstdError) as exc:
+            raise HistoryError(f'Cannot decompress rollout: {path}') from exc
+        return
     try:
         process = subprocess.Popen(['zstd', '-dc', '--', str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except FileNotFoundError:
-        raise HistoryError('zstd is required to read .jsonl.zst rollouts') from None
+        raise HistoryError('zstd is required to read .jsonl.zst rollouts (macOS: brew install zstd; '
+                           'Windows: winget install Meta.Zstandard)') from None
 
     def verify_eof():
         if process.wait():
@@ -796,6 +809,9 @@ def parser():
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='replace')
     try:
         args = parser().parse_args()
         if getattr(args, 'query', None) == '':
