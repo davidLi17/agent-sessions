@@ -2,7 +2,7 @@
 """Local Codex history reader. Standard library only; never writes history or caches."""
 import argparse
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 import json
 import os
@@ -206,6 +206,21 @@ class Store:
                     warn(self.warnings, f'{path}: {exc}')
                 self.diagnostics.append(info)
         self.index_path = self.root / 'session_index.jsonl'
+        self._rollout_paths = None
+        self._history_scope = None
+        self._history_db = None
+
+    @contextmanager
+    def history_connection(self):
+        # Full searches reuse the read-only connection and SQLite's in-memory
+        # page cache. ExitStack closes it even when a session fails to parse.
+        if self._history_scope is None:
+            with connect_ro(self.history) as db:
+                yield db
+        else:
+            if self._history_db is None:
+                self._history_db = self._history_scope.enter_context(connect_ro(self.history))
+            yield self._history_db
 
     def catalog(self):
         records = {}
@@ -285,10 +300,24 @@ class Store:
         sid = session['id']
         if not re.fullmatch(r'[A-Za-z0-9_-]+', sid):
             raise HistoryError('Invalid session ID for legacy discovery')
-        paths = []
-        for folder in ROLLOUT_DIRS:
-            for suffix in ('.jsonl', '.jsonl.zst'):
-                paths.extend(self.root.glob(f'{folder}/**/*{sid}{suffix}'))
+        # Discover once per invocation. Repeating the recursive glob for each
+        # session dominates full searches; keep only paths in memory, never a
+        # persistent index. Retain suffix matching (including legacy aliases)
+        # and the original folder/suffix order and ambiguity checks.
+        if self._rollout_paths is None:
+            self._rollout_paths = []
+            for folder in ROLLOUT_DIRS:
+                for suffix in ('.jsonl', '.jsonl.zst'):
+                    self._rollout_paths.extend(self.root.glob(f'{folder}/**/*{suffix}'))
+        paths = [p for p in self._rollout_paths
+                 if p.name.endswith((sid + '.jsonl', sid + '.jsonl.zst'))]
+        # Logs can appear or move to archived_sessions after discovery. Retry
+        # this ID against disk if the snapshot missed it or any candidate moved.
+        if not paths or any(not p.is_file() for p in paths):
+            paths = []
+            for folder in ROLLOUT_DIRS:
+                for suffix in ('.jsonl', '.jsonl.zst'):
+                    paths.extend(self.root.glob(f'{folder}/**/*{sid}{suffix}'))
         paths = [p.resolve() for p in paths if p.is_file()]
         if len(paths) != 1:
             raise HistoryError(f'Legacy source count={len(paths)} for {sid}; need exactly one rollout')
@@ -301,7 +330,7 @@ class Store:
         warnings = []
         if self.history:
             try:
-                with connect_ro(self.history) as db:
+                with self.history_connection() as db:
                     all_count = db.execute('SELECT count(*) FROM thread_items WHERE thread_id=?', (sid,)).fetchone()[0]
                     if all_count:
                         phase = "CASE WHEN json_valid(item_json) THEN json_extract(item_json, '$.phase') ELSE '__invalid__' END"
@@ -613,6 +642,13 @@ def clip(item, char_offset, max_chars):
 
 def run(args):
     store = Store(args.root)
+    with ExitStack() as history_scope:
+        if args.command == 'search':
+            store._history_scope = history_scope
+        return run_command(args, store)
+
+
+def run_command(args, store):
     base = dict(command=args.command, root=str(store.root), warnings=store.warnings)
     if args.command == 'doctor':
         base.update(databases=store.diagnostics, selected_state=str(store.state) if store.state else None,

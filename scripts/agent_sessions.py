@@ -15,6 +15,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -327,6 +328,21 @@ def run_backend(name: str, argv: list[str]) -> dict:
     return r
 
 
+def spawn_backend(cmd: list[str], timeout: int) -> subprocess.CompletedProcess:
+    """subprocess.run, but in its own process group so a timeout also ends the backend's workers."""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            proc.kill()
+        proc.communicate()
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
 def _run_backend(name: str, argv: list[str]) -> dict:
     """Run one backend script; return {ok, data|error, exit}. Exit 1 + JSON = partial."""
     b = BACKENDS[name]
@@ -341,8 +357,7 @@ def _run_backend(name: str, argv: list[str]) -> dict:
         raise CliError("CLI_INPUT_ERROR", "AGENT_SESSIONS_TIMEOUT must be > 0", exit_code=2,
                        next_command="agent-sessions doctor", details={"argument": "AGENT_SESSIONS_TIMEOUT"})
     try:
-        p = subprocess.run([sys.executable, "-B", str(b["script"]), *argv],
-                           capture_output=True, text=True, timeout=timeout)
+        p = spawn_backend([sys.executable, "-B", str(b["script"]), *argv], timeout)
     except subprocess.TimeoutExpired:
         return backend_failure(name, f"timeout after {timeout}s", code="BACKEND_TIMEOUT")
     except OSError as err:

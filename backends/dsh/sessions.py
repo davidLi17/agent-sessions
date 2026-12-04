@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Read-only DSH v4 session discovery, text search and context extraction."""
 import argparse
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+from contextlib import closing
 import datetime as dt
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -10,6 +14,11 @@ import shutil
 import subprocess
 import sys
 from zoneinfo import ZoneInfo
+
+try:
+    from compression import zstd
+except ImportError:  # Python 3.10–3.13 use the existing zstd command.
+    zstd = None
 
 TZ = ZoneInfo("Asia/Shanghai")
 TYPES = {"session", "session/title", "user/message", "assistant/message"}
@@ -67,55 +76,11 @@ def redact(text):
     return re.sub(r"\bsk-[A-Za-z0-9_-]{20,}", "[REDACTED_API_KEY]", text)
 
 
-def load_session(path):
-    header = None
-    titles, messages, seen = [], [], set()
-    boundary = None
-    warnings = []
+def cli_lines(path):
     proc = subprocess.Popen(["zstd", "-dc", str(path)], stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, encoding="utf-8")
     try:
-        for number, line in enumerate(proc.stdout, 1):
-            match = TYPE_PREFIX.match(line)
-            if match and match.group(1) not in TYPES:
-                continue
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"invalid JSON at line {number}: {exc.msg}") from exc
-            if not isinstance(event, dict):
-                raise ValueError(f"expected JSON object at line {number}")
-            kind = event.get("type")
-            if number == 1:
-                if kind != "session":
-                    raise ValueError("first line is not a session header")
-                header = event
-            data = event.get("data", {})
-            if not isinstance(data, dict):
-                continue
-            if kind == "session/title":
-                title = data.get("title")
-                if isinstance(title, str) and title and (not titles or titles[-1] != title):
-                    titles.append(title)
-            if kind not in {"user/message", "assistant/message"}:
-                continue
-            role = "user" if kind == "user/message" else "assistant"
-            msg = data if role == "user" else data.get("message", {})
-            if not isinstance(msg, dict):
-                continue
-            text = text_parts(msg.get("content"))
-            if role == "user" and text.startswith("Side conversation boundary."):
-                boundary = number
-                continue
-            if not text or (role == "user" and is_noise(text)):
-                continue
-            message_id = msg.get("id")
-            if message_id and (role, str(message_id)) in seen:
-                continue
-            if message_id:
-                seen.add((role, str(message_id)))
-            messages.append({"line": number, "role": role, "message_id": message_id,
-                             "time_epoch": timestamp(event.get("time")), "text": redact(text)})
+        yield from proc.stdout
         stderr = proc.stderr.read()
         code = proc.wait()
         if code != 0:
@@ -126,6 +91,54 @@ def load_session(path):
             proc.wait()
         proc.stdout.close()
         proc.stderr.close()
+
+
+def parse_session(path, lines, *, keep_text=True):
+    header = None
+    titles, messages, seen = [], [], set()
+    boundary = None
+    warnings = []
+    for number, line in enumerate(lines, 1):
+        match = TYPE_PREFIX.match(line)
+        if match and match.group(1) not in TYPES:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid JSON at line {number}: {exc.msg}") from exc
+        if not isinstance(event, dict):
+            raise ValueError(f"expected JSON object at line {number}")
+        kind = event.get("type")
+        if number == 1:
+            if kind != "session":
+                raise ValueError("first line is not a session header")
+            header = event
+        data = event.get("data", {})
+        if not isinstance(data, dict):
+            continue
+        if kind == "session/title":
+            title = data.get("title")
+            if isinstance(title, str) and title and (not titles or titles[-1] != title):
+                titles.append(title)
+        if kind not in {"user/message", "assistant/message"}:
+            continue
+        role = "user" if kind == "user/message" else "assistant"
+        msg = data if role == "user" else data.get("message", {})
+        if not isinstance(msg, dict):
+            continue
+        text = text_parts(msg.get("content"))
+        if role == "user" and text.startswith("Side conversation boundary."):
+            boundary = number
+            continue
+        if not text or (role == "user" and is_noise(text)):
+            continue
+        message_id = msg.get("id")
+        if message_id and (role, str(message_id)) in seen:
+            continue
+        if message_id:
+            seen.add((role, str(message_id)))
+        messages.append({"line": number, "role": role, "message_id": message_id,
+                         "time_epoch": timestamp(event.get("time")), "text": redact(text) if keep_text else ""})
     if header is None:
         raise ValueError("missing session header")
     if header.get("version") != 4:
@@ -148,6 +161,18 @@ def load_session(path):
             "_activity": activity if activity is not None else path.stat().st_mtime, "_messages": messages}
 
 
+def load_session(path, *, keep_text=True, bulk=False):
+    if bulk and zstd is not None:
+        try:
+            with zstd.open(path, "rt", encoding="utf-8") as lines:
+                return parse_session(path, lines, keep_text=keep_text)
+        except (EOFError, OSError, ValueError, zstd.ZstdError):
+            # Replay failures through the original reader to preserve its diagnostics.
+            pass
+    with closing(cli_lines(path)) as lines:
+        return parse_session(path, lines, keep_text=keep_text)
+
+
 def public(record):
     return {k: v for k, v in record.items() if not k.startswith("_")}
 
@@ -160,13 +185,44 @@ def selected_message(message, max_chars):
     return out
 
 
-def scan(paths):
+def scan_one(path, *, query, include_derived):
+    try:
+        record = load_session(path, keep_text=query is not None, bulk=True)
+        if query is not None and record["user_messages"] and (include_derived or not record["derived"]):
+            record["_messages"] = [m for m in record["_messages"] if query in m["text"].casefold()]
+        else:
+            record["_messages"] = []
+        return record, None
+    except (OSError, ValueError, UnicodeError) as exc:
+        return None, {"source_path": str(path), "error": str(exc)}
+
+
+def scan(paths, args):
+    query = args.query.casefold() if args.command == "search" and args.query.strip() else None
+    worker = partial(scan_one, query=query, include_derived=args.include_derived)
     sessions, errors = [], []
+    workers = min(8, os.cpu_count() or 1, len(paths))
+    if not paths:
+        return sessions, errors
+    submitted = {}
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        for path in paths:
+            try:
+                submitted[path] = pool.submit(worker, path)
+            except BrokenProcessPool:
+                break
+
+    # Shutdown has settled every submitted future, including out-of-order results.
     for path in paths:
-        try:
-            sessions.append(load_session(path))
-        except (OSError, ValueError, UnicodeError) as exc:
-            errors.append({"source_path": str(path), "error": str(exc)})
+        future = submitted.pop(path, None)
+        if future is None or isinstance(future.exception(), BrokenProcessPool):
+            record, error = worker(path)
+        else:
+            record, error = future.result()
+        if error is None:
+            sessions.append(record)
+        else:
+            errors.append(error)
     return sessions, errors
 
 
@@ -272,7 +328,7 @@ def run(args):
                     "next_offset": None if sampling or args.offset + len(indices) >= len(messages) else args.offset + len(indices),
                     "messages": [selected_message(messages[i], args.max_chars) for i in indices]})
         return out, 0
-    sessions, errors = scan(paths)
+    sessions, errors = scan(paths, args)
     records = filter_sessions(sessions, args)
     out = {"root": str(root), "scanned_files": len(paths), "readable_files": len(sessions),
            "errors": errors, "partial": bool(errors)}

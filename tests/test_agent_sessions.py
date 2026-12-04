@@ -338,13 +338,13 @@ class Output(Base):
         self.assertEqual((exit_code, json.loads(stdout)["error"]["code"], stderr), (1, "CLI_INTERNAL_ERROR", ""))
         for outcome, code in ((subprocess.TimeoutExpired("fake", 180), "BACKEND_TIMEOUT"),
                               (subprocess.CompletedProcess([], 2, "", "usage: sessions.py read"), "BACKEND_ERROR")):
-            with patch.object(AS.subprocess, "run", side_effect=outcome if isinstance(outcome, Exception) else None,
+            with patch.object(AS, "spawn_backend", side_effect=outcome if isinstance(outcome, Exception) else None,
                               return_value=outcome if not isinstance(outcome, Exception) else None):
                 result = AS._run_backend("dsh", ["read", "--session", "s1"])
             self.assertFalse(result["ok"])
             self.assertEqual(result["code"], code)
         payload = {"error": "storage cap", "hint": "Try `python3 sessions.py read --session s1 --offset 0 --limit 1 --max-chars 20000`."}
-        with patch.object(AS.subprocess, "run", return_value=subprocess.CompletedProcess([], 2, json.dumps(payload), "")):
+        with patch.object(AS, "spawn_backend", return_value=subprocess.CompletedProcess([], 2, json.dumps(payload), "")):
             result = AS._run_backend("dsh", ["read", "--session", "s1"])
         a = read_ns("dsh:s1")
         a.json = True
