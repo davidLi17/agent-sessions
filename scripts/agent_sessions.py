@@ -129,6 +129,42 @@ HINTS = {
 }
 
 
+# AGENT_SESSIONS_PLAIN_ERRORS=1 keeps only code, message and factual details in errors: the baseline
+# ("A") arm when evaluating how much next-step guidance helps agents recover. Unset = normal output.
+PLAIN_ERRORS_ENV = "AGENT_SESSIONS_PLAIN_ERRORS"
+# suggestion/suggestions: typo fixes and ranked candidates with ready-made commands; read/read_args: per-candidate commands.
+GUIDANCE_KEYS = frozenset({"hint", "next_command", "suggestion", "suggestions", "read", "read_args"})
+
+
+def plain_errors() -> bool:
+    return os.environ.get(PLAIN_ERRORS_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def strip_guidance(value, key=None):
+    """Drop next-step guidance (hints, ready-to-run commands, typo suggestions) at any depth."""
+    if isinstance(value, dict):
+        return {k: strip_guidance(v, k) for k, v in value.items() if k not in GUIDANCE_KEYS}
+    if isinstance(value, list):
+        return [strip_guidance(v) for v in value]
+    if key == "raw" and isinstance(value, str) and value.lstrip().startswith("{"):
+        try:
+            decoded = json.loads(value)
+        except json.JSONDecodeError:
+            return value
+        if isinstance(decoded, dict) and GUIDANCE_KEYS & decoded.keys():
+            return json.dumps(strip_guidance(decoded), ensure_ascii=False)
+    return value
+
+
+def disable_suggestions(parser):
+    """Plain errors also silence argparse's own "maybe you meant ..." (on by default from Python 3.15)."""
+    parser.suggest_on_error = False
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for sub in action.choices.values():
+                disable_suggestions(sub)
+
+
 def json_mode(a) -> bool:
     return bool(getattr(a, "json", False))
 
@@ -170,8 +206,9 @@ def to_error_payload(err, a, argv) -> dict:
     hint = err.hint or f"{lead}: `{command}`."
     if err.next_command and err.next_command != command:
         hint = hint.replace(f"`{err.next_command}`", f"`{command}`")
-    return {"code": err.code, "message": err.message, "hint": hint,
-            "next_command": command, "details": err.details}
+    payload = {"code": err.code, "message": err.message, "hint": hint,
+               "next_command": command, "details": err.details}
+    return strip_guidance(payload) if plain_errors() else payload
 
 
 def envelope(out, status=None) -> dict:
@@ -182,7 +219,12 @@ def envelope(out, status=None) -> dict:
 def emit(out, as_text=False):
     if as_text and out["status"] == "error":
         err = out["error"]
-        print(f"✗ {err['message']}\n  Hint: {err['hint']}\n  Next: {err['next_command']}", file=sys.stderr)
+        lines = [f"✗ {err['message']}"]
+        if "hint" in err:
+            lines.append(f"  Hint: {err['hint']}")
+        if "next_command" in err:
+            lines.append(f"  Next: {err['next_command']}")
+        print("\n".join(lines), file=sys.stderr)
     else:
         print(render_text(out) if as_text else json.dumps(out, ensure_ascii=False, indent=2))
 
@@ -501,7 +543,8 @@ def platform_status(name: str, r: dict, extra: dict | None = None, a=None) -> di
     st = {"platform": name, "ok": r["ok"], "elapsed_s": r.get("elapsed_s")}
     if not r["ok"]:
         err = to_error_payload(backend_error(name, r, a), a, [])
-        st.update({"error": err["message"], "code": err["code"], "hint": err["hint"], "next_command": err["next_command"], "details": err["details"]})
+        st["error"] = err["message"]
+        st.update({key: err[key] for key in ("code", "hint", "next_command", "details") if key in err})
         st.update({"warnings": [], "errors": [], "warnings_omitted": 0, "errors_omitted": 0})
         return st
     d = r["data"]
@@ -1243,7 +1286,7 @@ def render_text(out: dict) -> str:
             lines.append(f"[{mark}] {p['platform']:12s} {p.get('root') or p.get('error', '')}")
             for w in p.get("warnings", []):
                 lines.append(f"        ! {short(w['message'], 140)}")
-            if not p["ok"]:
+            if not p["ok"] and "hint" in p:
                 lines.append(f"        Hint: {p['hint']}")
         return "\n".join(lines)
     if cmd in ("list", "search"):
@@ -1501,6 +1544,8 @@ def main(argv=None) -> int:
     a = argparse.Namespace(command=sub, json=not as_text, _argv=argv)
     try:
         p = build_parser()
+        if plain_errors():
+            disable_suggestions(p)
         p._command = sub
         Parser._argv = argv  # subparsers are separate instances; share the raw argv for typo fixes
         a = p.parse_args(argv)

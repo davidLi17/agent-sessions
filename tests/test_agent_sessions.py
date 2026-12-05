@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -70,8 +71,17 @@ def msgs(*texts):
     return [{"ordinal": i, "role": "user" if i % 2 == 0 else "assistant", "text": t} for i, t in enumerate(texts)]
 
 
+def isolate_env(test):
+    """Run the test with the developer's AGENT_SESSIONS_PLAIN_ERRORS removed; restored on cleanup."""
+    patcher = patch.dict(AS.os.environ)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    AS.os.environ.pop(AS.PLAIN_ERRORS_ENV, None)
+
+
 class Base(unittest.TestCase):
     def setUp(self):
+        isolate_env(self)
         self.tmp = tempfile.TemporaryDirectory()
         self.saved = {n: dict(b) for n, b in AS.BACKENDS.items()}
         self.root = Path(self.tmp.name)
@@ -233,6 +243,38 @@ class Search(Base):
         self.assertFalse(st["claude-code"]["ok"])  # missing backend is reported, not fatal
 
 
+# Every error code the dispatcher can raise from the CLI, with its exit code.
+ERROR_CASES = [
+    (["search"], "CLI_ARGS_MISSING", 2),
+    (["read"], "CLI_ARGS_MISSING", 2),
+    ([], "CLI_ARGS_MISSING", 2),
+    (["frob"], "CLI_PARSE_ERROR", 2),
+    (["serch"], "CLI_PARSE_ERROR", 2),
+    (["rd", "x"], "CLI_PARSE_ERROR", 2),
+    (["list", "--bogus"], "CLI_PARSE_ERROR", 2),
+    (["list", "--limt", "2"], "CLI_PARSE_ERROR", 2),
+    (["list", "--limit", "abc"], "CLI_PARSE_ERROR", 2),
+    (["list", "--since", "yesterday"], "CLI_INPUT_ERROR", 2),
+    (["list", "--until", "2026-13-45"], "CLI_INPUT_ERROR", 2),
+    (["list", "-p", "foo"], "CLI_INPUT_ERROR", 2),
+    (["list", "--limit", "0"], "CLI_INPUT_ERROR", 2),
+    (["search", "foo", "--max-chars", "0"], "CLI_INPUT_ERROR", 2),
+    (["search", "foo", "--offset", "-5"], "CLI_INPUT_ERROR", 2),
+    (["search", "foo", "--offset=-5"], "CLI_INPUT_ERROR", 2),
+    (["search", " "], "CLI_INPUT_ERROR", 2),
+    (["read", "dsh:session-1", "--head", "0", "--tail", "0"], "CLI_INPUT_ERROR", 2),
+    (["read", "nope", "-p", "dsh"], "SESSION_NOT_FOUND", 3),
+    (["read", "foo:bar", "-p", "dsh"], "SESSION_NOT_FOUND", 3),
+    (["read", "01a", "-p", "codex,trae"], "SESSION_AMBIGUOUS", 3),
+    (["read", "dsh:session-1", "--char-offset", "100"], "READ_OPTION_UNSUPPORTED", 2),
+    (["read", "dsh:session-1", "--commentary"], "READ_OPTION_UNSUPPORTED", 2),
+    (["read", "dsh:session-1", "--offset", "999"], "READ_OUT_OF_RANGE", 2),
+    (["list", "-p", "agy"], "BACKEND_UNAVAILABLE", 1),
+    (["read", "agy:missing"], "BACKEND_MISSING", 1),
+    (["list", "--json", "--text"], "CLI_PARSE_ERROR", 2),
+]
+
+
 class Output(Base):
     def invoke(self, argv):
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -244,36 +286,7 @@ class Output(Base):
         self.only("dsh", "codex", "trae")
         for name, sid in (("dsh", "session-1"), ("codex", "01a1"), ("trae", "01a2")):
             self.fake(name, {"sessions": [{"id": sid, "title": name, "last": "", "messages": msgs("x", "y")} ]})
-        cases = [
-            (["search"], "CLI_ARGS_MISSING", 2),
-            (["read"], "CLI_ARGS_MISSING", 2),
-            ([], "CLI_ARGS_MISSING", 2),
-            (["frob"], "CLI_PARSE_ERROR", 2),
-            (["serch"], "CLI_PARSE_ERROR", 2),
-            (["rd", "x"], "CLI_PARSE_ERROR", 2),
-            (["list", "--bogus"], "CLI_PARSE_ERROR", 2),
-            (["list", "--limt", "2"], "CLI_PARSE_ERROR", 2),
-            (["list", "--limit", "abc"], "CLI_PARSE_ERROR", 2),
-            (["list", "--since", "yesterday"], "CLI_INPUT_ERROR", 2),
-            (["list", "--until", "2026-13-45"], "CLI_INPUT_ERROR", 2),
-            (["list", "-p", "foo"], "CLI_INPUT_ERROR", 2),
-            (["list", "--limit", "0"], "CLI_INPUT_ERROR", 2),
-            (["search", "foo", "--max-chars", "0"], "CLI_INPUT_ERROR", 2),
-            (["search", "foo", "--offset", "-5"], "CLI_INPUT_ERROR", 2),
-            (["search", "foo", "--offset=-5"], "CLI_INPUT_ERROR", 2),
-            (["search", " "], "CLI_INPUT_ERROR", 2),
-            (["read", "dsh:session-1", "--head", "0", "--tail", "0"], "CLI_INPUT_ERROR", 2),
-            (["read", "nope", "-p", "dsh"], "SESSION_NOT_FOUND", 3),
-            (["read", "foo:bar", "-p", "dsh"], "SESSION_NOT_FOUND", 3),
-            (["read", "01a", "-p", "codex,trae"], "SESSION_AMBIGUOUS", 3),
-            (["read", "dsh:session-1", "--char-offset", "100"], "READ_OPTION_UNSUPPORTED", 2),
-            (["read", "dsh:session-1", "--commentary"], "READ_OPTION_UNSUPPORTED", 2),
-            (["read", "dsh:session-1", "--offset", "999"], "READ_OUT_OF_RANGE", 2),
-            (["list", "-p", "agy"], "BACKEND_UNAVAILABLE", 1),
-            (["read", "agy:missing"], "BACKEND_MISSING", 1),
-            (["list", "--json", "--text"], "CLI_PARSE_ERROR", 2),
-        ]
-        for argv, code, expected_exit in cases:
+        for argv, code, expected_exit in ERROR_CASES:
             with self.subTest(argv=argv):
                 exit_code, stdout, stderr = self.invoke([*argv, "--json"])
                 out = json.loads(stdout)
@@ -433,8 +446,121 @@ class Output(Base):
             self.assertNotIn(forbidden, source)
 
 
+def guidance_paths(value, path="$"):
+    """Where next-step guidance keys occur anywhere inside a payload."""
+    found = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in AS.GUIDANCE_KEYS:
+                found.append(f"{path}.{key}")
+            found += guidance_paths(item, f"{path}.{key}")
+    elif isinstance(value, list):
+        for i, item in enumerate(value):
+            found += guidance_paths(item, f"{path}[{i}]")
+    return found
+
+
+class PlainErrors(Base):
+    """AGENT_SESSIONS_PLAIN_ERRORS=1 is the baseline arm of the hint A/B evaluation."""
+    invoke = Output.invoke
+
+    def setUp(self):
+        super().setUp()
+        self.only("dsh", "codex", "trae")
+        for name, sid in (("dsh", "session-1"), ("codex", "01a1"), ("trae", "01a2")):
+            self.fake(name, {"sessions": [{"id": sid, "title": name, "last": "", "messages": msgs("x", "y")}]})
+
+    def run_both(self, argv):
+        normal = self.invoke(argv)
+        with patch.dict(AS.os.environ, {AS.PLAIN_ERRORS_ENV: "1"}):
+            plain = self.invoke(argv)
+        return normal, plain
+
+    def test_error_matrix_keeps_code_message_and_facts_drops_guidance(self):
+        for argv, code, expected_exit in ERROR_CASES:
+            with self.subTest(argv=argv):
+                (n_exit, n_out, n_err), (p_exit, p_out, p_err) = self.run_both([*argv, "--json"])
+                normal, plain = json.loads(n_out), json.loads(p_out)
+                self.assertEqual((p_exit, plain["status"], plain["ok"], plain["error"]["code"]), (expected_exit, "error", False, code))
+                self.assertEqual(p_exit, n_exit)
+                # same message, minus argparse's own typo suggestion (Python 3.15+ adds it by default)
+                self.assertEqual(plain["error"]["message"], re.sub(r", maybe you meant '[^']*'\?", "", normal["error"]["message"]))
+                self.assertEqual(plain["error"]["details"], AS.strip_guidance(normal["error"]["details"]))
+                self.assertEqual(set(plain["error"]), {"code", "message", "details"})
+                self.assertEqual(guidance_paths(plain), [])
+                self.assertIn("next_command", normal["error"])  # switch off: unchanged
+                self.assertEqual((n_err, p_err), ("", ""))
+                if code == "SESSION_AMBIGUOUS":
+                    # candidate IDs are facts about the error; their ready-made read commands are guidance
+                    self.assertEqual([c["session_id"] for c in plain["error"]["details"]["candidates"]], ["01a1", "01a2"])
+                    self.assertIn("read", normal["error"]["details"]["candidates"][0])
+                if "serch" in argv or "--limt" in argv:
+                    self.assertIn("suggestion", normal["error"]["details"])
+                    self.assertNotIn("Did you mean", p_out)
+                    self.assertNotIn("maybe you meant", plain["error"]["message"])  # argparse's own, Python 3.15+
+                if argv[:1] == ["rd"]:
+                    # weak guesses: the ranked candidate list and its commands are guidance too
+                    self.assertIn("Not sure what", normal["error"]["hint"])
+                    self.assertEqual(normal["error"]["details"]["suggestions"][0]["value"], "read")
+                    self.assertNotIn("suggestions", plain["error"]["details"])
+                    self.assertNotIn("Candidates", p_out)
+
+    def test_text_mode_prints_only_the_message(self):
+        (n_exit, n_out, n_err), (p_exit, p_out, p_err) = self.run_both(["search", "--text"])
+        self.assertEqual((n_exit, p_exit, n_out, p_out), (2, 2, "", ""))
+        self.assertIn("  Hint: ", n_err)
+        self.assertEqual(p_err, "✗ Missing --query\n")
+        (_, _, n_err), (_, _, p_err) = self.run_both(["skill", "instal", "--text"])
+        self.assertIn("Did you mean", n_err)
+        self.assertEqual(p_err.count("\n"), 1)
+        self.assertNotIn("Next:", p_err)
+        self.assertNotIn("maybe you meant", p_err)
+
+    def test_failed_platform_rows_and_doctor(self):
+        for argv in (["search", "x", "-p", "dsh,agy"], ["list", "-p", "dsh,agy"], ["doctor", "-p", "dsh,agy"]):
+            with self.subTest(argv=argv):
+                (n_exit, n_out, _), (p_exit, p_out, _) = self.run_both([*argv, "--json"])
+                normal, plain = json.loads(n_out), json.loads(p_out)
+                self.assertEqual(p_exit, n_exit)
+                n_row, p_row = normal["platforms"][1], plain["platforms"][1]
+                self.assertEqual((p_row["platform"], p_row["ok"], p_row["code"]), ("agy", False, "BACKEND_MISSING"))
+                self.assertEqual(p_row["error"], n_row["error"])
+                self.assertIn("hint", n_row)
+                self.assertEqual(guidance_paths(p_row), [])
+                self.assertEqual(plain["platforms"][0], normal["platforms"][0] | {"elapsed_s": plain["platforms"][0]["elapsed_s"]})
+        (_, n_text, _), (_, p_text, _) = self.run_both(["doctor", "-p", "dsh,agy", "--text"])
+        self.assertIn("Hint:", n_text)
+        self.assertNotIn("Hint:", p_text)
+        self.assertIn("[ERR] agy", p_text)
+
+    def test_backend_supplied_hints_are_stripped_from_raw_details(self):
+        payload = {"error": "storage cap", "hint": "Try `python3 sessions.py read --session s1 --offset 0 --limit 1`.",
+                   "next_command": "python3 sessions.py read --session s1"}
+        done = subprocess.CompletedProcess([], 2, json.dumps(payload), "")
+        with patch.object(AS, "spawn_backend", return_value=done):
+            (_, n_out, _), (_, p_out, _) = self.run_both(["read", "dsh:s1", "--json"])
+        self.assertIn("Try `agent-sessions read", json.loads(n_out)["error"]["hint"])
+        plain = json.loads(p_out)
+        self.assertEqual((plain["error"]["code"], plain["error"]["message"]), ("BACKEND_ERROR", "storage cap"))
+        self.assertNotIn("hint", p_out)
+        self.assertNotIn("next_command", p_out)
+
+    def test_switch_values(self):
+        for value, expected in (("1", True), ("true", True), (" YES ", True), ("on", True), ("", False), ("0", False), ("no", False)):
+            with self.subTest(value=value), patch.dict(AS.os.environ, {AS.PLAIN_ERRORS_ENV: value}):
+                self.assertIs(AS.plain_errors(), expected)
+        AS.os.environ.pop(AS.PLAIN_ERRORS_ENV, None)
+        self.assertFalse(AS.plain_errors())
+        # successful output (pagination commands, empty-result hints) is not error output and stays as is
+        with patch.dict(AS.os.environ, {AS.PLAIN_ERRORS_ENV: "1"}):
+            out = json.loads(self.invoke(["search", "nothing-matches", "-p", "dsh", "--json"])[1])
+        self.assertEqual(out["status"], "ok")
+        self.assertIn("next_command", out)
+
+
 class Skill(unittest.TestCase):
     def setUp(self):
+        isolate_env(self)
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name)
         self.home = self.base / "home"
