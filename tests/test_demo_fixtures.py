@@ -40,12 +40,16 @@ def fixture_texts():
 @unittest.skipUnless(zstd is not None or shutil.which("zstd"), "DSH logs need Python 3.14+ or the zstd command")
 class DemoHome(unittest.TestCase):
     def test_spec_sessions_facts_errors_and_facts_md(self):
-        problems, rows = B.verify()
+        # verify() also runs every error command in both modes: A carries no next step, and for keywords that
+        # start with "-" the command B prints is executed and must return exactly the expected sessions.
+        problems, data = B.verify()
         self.assertEqual(problems, [])
+        rows = data["sessions"]
         self.assertGreaterEqual(len(rows), 30)
         self.assertEqual({platform for platform, _ in rows}, {"dsh", "codex", "claude-code", "trae", "agy"})
+        self.assertTrue(all(data["errors"][c]["hits"] for c, *_ in B.DASH_KEYWORDS))
         committed = (B.HOME / "FACTS.md").read_text(encoding="utf-8")
-        self.assertEqual(committed, B.render_facts(rows), "FACTS.md is stale: run python3 fixtures/build_demo_home.py")
+        self.assertEqual(committed, B.render_facts(data), "FACTS.md is stale: run python3 fixtures/build_demo_home.py")
 
     def test_only_fictional_paths(self):
         hits = [(str(p.relative_to(B.HOME)), m) for p, text in fixture_texts() for m in set(FOREIGN_HOME.findall(text))]

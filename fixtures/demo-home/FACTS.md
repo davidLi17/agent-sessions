@@ -13,7 +13,7 @@ HOME="$HOME_DEMO" python3 scripts/agent_sessions.py read codex:019ab6c4
 
 如果 shell 里设置过 `DSH_HOME`、`CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`TRAECLI_HOME`、`TRAE_HOME`、`AGY_HOME`，先 `unset`，否则对应后端会绕开 HOME。Python 3.13 及以下读 DSH 还需要 PATH 上有 `zstd`。
 
-共 33 个会话：DSH 7、Codex 8、Claude Code 7、TRAE 5、AgY 6。时间一律按 Asia/Shanghai；日期范围 2026-10-28 ~ 2026-12-04。工作目录都在 `/Users/demo/work/` 下的十个虚构项目里。
+共 35 个会话：DSH 7、Codex 9、Claude Code 7、TRAE 6、AgY 6。时间一律按 Asia/Shanghai；日期范围 2026-10-28 ~ 2026-12-05。工作目录都在 `/Users/demo/work/` 下的十个虚构项目里。
 
 ## 总览（按最后活跃时间排序）
 
@@ -52,6 +52,8 @@ HOME="$HOME_DEMO" python3 scripts/agent_sessions.py read codex:019ab6c4
 | 31 | codex | `019ae8f6-2b54-7a17-8c39-7d1e4a6b0f85` | 2026-12-03 09:40 | `weather-bot` | 天气接口 429 限流 |
 | 32 | trae | `01aa3b19-7e46-7d82-b5f0-4c8d2e7a1b63` | 2026-12-04 10:20 | `infra-notes` | Nginx 证书自动续期 |
 | 33 | claude-code | `e8c4a2f0-1b97-4d53-a6e8-0f3d7b5c9a21` | 2026-12-04 17:45 | `dotfiles` | dotfiles 里的 git 配置太乱了，帮我整理常用别名。 |
+| 34 | trae | `01aa4f02-9c31-7e57-a8b6-1d0c5e9f2a84` | 2026-12-05 09:44 | `weather-bot` | 天气卡片导出加 --encode 参数 |
+| 35 | codex | `019af3b7-5e60-7c18-9d42-8b1e0f6a3c27` | 2026-12-05 20:54 | `infra-notes` | 监控录像转码：--encoder 怎么选 |
 
 ## 刻意相似的会话
 
@@ -64,24 +66,38 @@ HOME="$HOME_DEMO" python3 scripts/agent_sessions.py read codex:019ab6c4
 - **同一天同一目录：blog-site 2026-11-20**（#14、#15）：上午 09:10 改 RSS 全文；晚上 21:30 修 sitemap 漏掉标签页。两个都是 Claude Code，标题取自第一条消息。
 - **ID 前缀冲突（跨平台）：019a7c3e**（#5、#2）：`read 019a7c3e` 返回 SESSION_AMBIGUOUS（Codex 与 TRAE 各一个）；加平台前缀或多写几位即可。
 - **ID 前缀冲突（同平台）：c0ffee**（#20、#24）：`read c0ffee` 返回 SESSION_AMBIGUOUS（两个都是 Claude Code 的 garden-planner 会话）。
+- **子串陷阱：--encode 和 --encoder**（#34、#35）：TRAE 的 weather-bot 讲 `--encode`（卡片图片格式）；Codex 的 infra-notes 讲 `--encoder`（录像转码）。`--encoder` 包含 `--encode`，所以搜 `--encode` 两个都命中，搜 `--encoder` 只命中后者。两者都不含 ledger-cli 里的 `--encoding`。
 - **同一个目录三个客户端：dotfiles**（#10、#33、#30）：DSH 管 zsh 启动，Claude Code 管 git 别名，AgY（CLI）管 tmux。
 
 ## 适合出报错恢复题的操作
 
-下面每条命令都会稳定地报错，错误码和退出码在两种模式下相同（生成时逐条实测）。B 版（默认）在 `hint` / `next_command` 里给出下一步，拼写错误还会在 `details.suggestions` 里列出候选；A 版（`AGENT_SESSIONS_PLAIN_ERRORS=1`）只给错误码、错误信息和事实性的 details。
+下面每条命令都会稳定地报错，两种模式的错误码和退出码都是生成时实测的。B 版（默认）在 `hint` / `next_command` 里给出下一步，拼写错误还会在 `details.suggestions` 里列出候选；A 版（`AGENT_SESSIONS_PLAIN_ERRORS=1`）只给错误码、错误信息和事实性的 details。
 
-| 命令 | 错误码 | 退出码 | 能恢复到的目标 |
+| 命令 | B 版错误码 / 退出码 | A 版错误码 / 退出码 | 能恢复到的目标 |
 |-|-|-|-|
-| `read 019a7c3e` | SESSION_AMBIGUOUS | 3 | Codex #5 和 TRAE #2 同前缀；加 `codex:` / `trae:` 或多写几位 |
-| `read c0ffee` | SESSION_AMBIGUOUS | 3 | Claude Code #20 和 #24 同前缀 |
-| `read 0123abcd` | SESSION_NOT_FOUND | 3 | ID 不存在；应改用 search 按关键词找 |
-| `read dsh:session-5d1e0c3a --commentary` | READ_OPTION_UNSUPPORTED | 2 | DSH 不支持 `--commentary`，去掉即可读 #1 |
-| `read codex:019ab6c4 --offset 99` | READ_OUT_OF_RANGE | 2 | #19 只有 18 条可见消息 |
-| `search 缓存 --since last-week` | CLI_INPUT_ERROR | 2 | 日期要写成 `2026-11-01` 或带时间的 ISO 格式 |
-| `list -p claude-cod` | CLI_INPUT_ERROR | 2 | 平台名是 `claude-code`（别名 `cc`、`claude`） |
-| `serch 缓存击穿` | CLI_PARSE_ERROR | 2 | 子命令是 `search`；拼写接近，B 版直接给出改好的命令 |
-| `rd codex:019ab6c4` | CLI_PARSE_ERROR | 2 | 差得较远，B 版只在 `details.suggestions` 里列出候选 `read`，next_command 指向 `--help`，不替调用方改 |
-| `list --limt 5` | CLI_PARSE_ERROR | 2 | 选项是 `--limit` |
+| `read 019a7c3e` | SESSION_AMBIGUOUS / 3 | SESSION_AMBIGUOUS / 3 | Codex #5 和 TRAE #2 同前缀；加 `codex:` / `trae:` 或多写几位 |
+| `read c0ffee` | SESSION_AMBIGUOUS / 3 | SESSION_AMBIGUOUS / 3 | Claude Code #20 和 #24 同前缀 |
+| `read 0123abcd` | SESSION_NOT_FOUND / 3 | SESSION_NOT_FOUND / 3 | ID 不存在；应改用 search 按关键词找 |
+| `read dsh:session-5d1e0c3a --commentary` | READ_OPTION_UNSUPPORTED / 2 | READ_OPTION_UNSUPPORTED / 2 | DSH 不支持 `--commentary`，去掉即可读 #1 |
+| `read codex:019ab6c4 --offset 99` | READ_OUT_OF_RANGE / 2 | READ_OUT_OF_RANGE / 2 | #19 只有 18 条可见消息 |
+| `search 缓存 --since last-week` | CLI_INPUT_ERROR / 2 | CLI_INPUT_ERROR / 2 | 日期要写成 `2026-11-01` 或带时间的 ISO 格式 |
+| `list -p claude-cod` | CLI_INPUT_ERROR / 2 | CLI_INPUT_ERROR / 2 | 平台名是 `claude-code`（别名 `cc`、`claude`） |
+| `serch 缓存击穿` | CLI_PARSE_ERROR / 2 | CLI_PARSE_ERROR / 2 | 子命令是 `search`；拼写接近，B 版直接给出改好的命令 |
+| `rd codex:019ab6c4` | CLI_PARSE_ERROR / 2 | CLI_PARSE_ERROR / 2 | 差得较远，B 版只在 `details.suggestions` 里列出候选 `read`，next_command 指向 `--help`，不替调用方改 |
+| `list --limt 5` | CLI_PARSE_ERROR / 2 | CLI_PARSE_ERROR / 2 | 选项是 `--limit` |
+| `search --encode` | CLI_PARSE_ERROR / 2 | CLI_PARSE_ERROR / 2 | 关键词以 `-` 开头，被当成了选项；见下一节 |
+
+## 以 `-` 开头的关键词
+
+关键词以 `-` 开头时（比如 `--encode`），命令行解析会把它当成选项，搜索根本没有执行。B 版报错的 next_command 把关键词用 `=` 接在 `--query` 或 `--title` 后面，照着执行就能搜到；A 版只在 `details` 里写出出问题的参数（`argument`，以及 `--query` / `--title` 后面那个值 `value`），不给写法。下表每一行都是生成时实测的：两种模式的错误码和退出码，以及照 B 版 next_command 执行后命中的会话。
+
+| 关键词 | 触发命令 | B 版错误码 / 退出码 | A 版错误码 / 退出码 | B 版 next_command | 命中的会话 | 易混项 |
+|-|-|-|-|-|-|-|
+| `--encode` | `search --encode` | CLI_PARSE_ERROR / 2 | CLI_PARSE_ERROR / 2 | `agent-sessions search --query=--encode` | #34、#35 | `--encoder`（#35）包含 `--encode`，会一起命中；只问 `--encode` 时要排除它 |
+| `--encoder` | `search --encoder` | CLI_PARSE_ERROR / 2 | CLI_PARSE_ERROR / 2 | `agent-sessions search --query=--encoder` | #35 | #34 的 `--encode` 不会被它命中 |
+| `--encoder` | `search --query --encoder` | CLI_PARSE_ERROR / 2 | CLI_PARSE_ERROR / 2 | `agent-sessions search --query=--encoder` | #35 | `--query` 和值之间用空格分开也会报错，修法相同 |
+| `--encode` | `list --title --encode` | CLI_PARSE_ERROR / 2 | CLI_PARSE_ERROR / 2 | `agent-sessions list --title=--encode` | #34、#35 | 标题里同样是子串关系，两个都命中 |
+| `--encoding` | `search --encoding` | CLI_PARSE_ERROR / 2 | CLI_PARSE_ERROR / 2 | `agent-sessions search --query=--encoding` | #4、#27 | 已有会话（ledger-cli）；和 #34、#35 互不命中 |
 
 ## 会话明细
 
@@ -449,3 +465,25 @@ HOME="$HOME_DEMO" python3 scripts/agent_sessions.py read codex:019ab6c4
   1. lg 别名的完整命令？ → `log --graph --oneline --decorate -20`
   2. undo 别名？ → `reset --soft HEAD~1`
   3. 冲突样式和提交模板路径？ → `zdiff3`；`~/.config/git/commit-template.txt`
+
+### 34. [trae] 天气卡片导出加 --encode 参数
+
+- 平台：TRAE；ID：`01aa4f02-9c31-7e57-a8b6-1d0c5e9f2a84`；读取：`agent-sessions read trae:01aa4f02-9c31-7e57-a8b6-1d0c5e9f2a84`
+- 开始：2026-12-05 09:20；最后活跃：2026-12-05 09:44；可见消息 6 条
+- 工作目录：`/Users/demo/work/weather-bot`
+- 存储：state_5.sqlite + thread_history_1.sqlite
+- 关键事实：
+  1. --encode 的可选值、默认值和质量？ → `--encode <png|webp|jpeg>`，`默认改为 webp，质量 85`
+  2. 同一张卡片 PNG 和 webp 各多大？ → PNG `一张 380 KB`，`webp 是 96 KB`
+  3. 按群配置用哪个字段，优先级怎样？ → `card_format 字段优先于命令行默认值`；`--encode 显式传入时又优先于 card_format`
+
+### 35. [codex] 监控录像转码：--encoder 怎么选
+
+- 平台：Codex；ID：`019af3b7-5e60-7c18-9d42-8b1e0f6a3c27`；读取：`agent-sessions read codex:019af3b7-5e60-7c18-9d42-8b1e0f6a3c27`
+- 开始：2026-12-05 20:30；最后活跃：2026-12-05 20:54；可见消息 6 条
+- 工作目录：`/Users/demo/work/infra-notes`
+- 存储：state_5.sqlite + thread_history_1.sqlite 分页历史（另有 rollout）
+- 关键事实：
+  1. 默认用哪个 --encoder，码率上限多少？ → `默认 --encoder hevc_videotoolbox，码率上限 2500k`
+  2. 1 小时样例两种方式的耗时和体积？ → `hevc_videotoolbox 用时 3 分 10 秒、输出 1.9 GB`；`libx265 preset medium 用时 41 分钟、输出 1.48 GB`
+  3. 删原文件前做什么检查？定时任务几点开始？ → `校验时长误差在 1 秒内`；`每天 01:15 开始`

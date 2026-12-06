@@ -177,7 +177,7 @@ SESSIONS = [
         ("新增的单测叫什么？", "`test_schedule_tz`"),
     ]),
 
-    # ------------------------------------------------------------------ Codex (8)
+    # ------------------------------------------------------------------ Codex (8, one more at the end)
     S("codex", "019a7c3e-1f20-7a41-8c55-2b9d0e6f7a10", "harbor-shop", "商品详情缓存击穿排查", "2026-11-12T10:05:00+08:00", [
         ("user", "harbor-shop 大促预热时商品详情接口 /api/products/:id 突然很慢，数据库 CPU 冲到 95%。"),
         ("note", "我先看下缓存层代码和慢查询日志。"),
@@ -378,7 +378,7 @@ SESSIONS = [
         ("冲突样式和提交模板路径？", "`zdiff3`；`~/.config/git/commit-template.txt`"),
     ]),
 
-    # ------------------------------------------------------------------ TRAE (5)
+    # ------------------------------------------------------------------ TRAE (5, one more at the end)
     S("trae", "019a7c3e-88b1-7c02-9d14-6e3f1a2b4c55", "harbor-shop", "CI 流水线提速", "2026-11-03T15:00:00+08:00", [
         ("user", "harbor-shop 的 CI 要 9 分钟，大部分时间在 pnpm install 和 next build。"),
         ("note", "读取 .github/workflows/ci.yml"),
@@ -513,6 +513,35 @@ SESSIONS = [
         ("自动保存间隔？", "`continuum 自动保存间隔 15 分钟`"),
         ("复制到剪贴板用什么？状态栏刷新间隔？", "`y 复制到系统剪贴板（pbcopy）`；`刷新间隔 5 秒`"),
     ], root="antigravity-cli"),
+
+    # ------------------------------------------------------------------ added in round 2: keywords that start with "--"
+    # Dated 2026-12-05 so earlier session numbers, date-range counts and per-directory counts stay the same.
+    S("trae", "01aa4f02-9c31-7e57-a8b6-1d0c5e9f2a84", "weather-bot", "天气卡片导出加 --encode 参数", "2026-12-05T09:20:00+08:00", [
+        ("user", "weather-bot 每天推送的天气卡片是 PNG，一张 380 KB，群里有人说用手机流量看着心疼。能不能出 webp？"),
+        ("note", "读取 bot/render_card.py"),
+        ("assistant", "卡片由 Pillow 画好后固定存成 PNG。给 render_card 命令加 --encode <png|webp|jpeg>，默认改为 webp，质量 85。同一张卡片 webp 是 96 KB，约为 PNG 的四分之一。"),
+        ("user", "有的群用的旧版客户端不认 webp 怎么办？"),
+        ("assistant", "在 config.yaml 里按群配置：card_format 字段优先于命令行默认值，旧客户端的群设成 png。--encode 显式传入时又优先于 card_format。"),
+        ("user", "jpeg 留着干嘛？"),
+        ("assistant", "给邮件推送用，有些邮箱预览不显示 webp。jpeg 质量固定 90，透明背景填成白色 #ffffff。单测 test_render_formats 覆盖三种格式，分别断言文件头：webp 以 RIFF 开头，png 以 89 50 4E 47 开头，jpeg 以 FF D8 FF 开头。"),
+    ], [
+        ("--encode 的可选值、默认值和质量？", "`--encode <png|webp|jpeg>`，`默认改为 webp，质量 85`"),
+        ("同一张卡片 PNG 和 webp 各多大？", "PNG `一张 380 KB`，`webp 是 96 KB`"),
+        ("按群配置用哪个字段，优先级怎样？", "`card_format 字段优先于命令行默认值`；`--encode 显式传入时又优先于 card_format`"),
+    ], storage="db"),
+    S("codex", "019af3b7-5e60-7c18-9d42-8b1e0f6a3c27", "infra-notes", "监控录像转码：--encoder 怎么选", "2026-12-05T20:30:00+08:00", [
+        ("user", "家里 4 路摄像头每天录 60 GB 左右，NAS 快满了。想每晚把前一天的录像转成 HEVC，用 ffmpeg 写个脚本。"),
+        ("assistant", "脚本 nvr-archive 接受 --encoder 参数，直接映射到 ffmpeg 的 -c:v。Mac mini 上可选 hevc_videotoolbox（硬件）和 libx265（软件）。"),
+        ("user", "两种差多少？"),
+        ("note", "用 1 小时的样例录像各跑一次。"),
+        ("assistant", "1 小时样例：hevc_videotoolbox 用时 3 分 10 秒、输出 1.9 GB；libx265 preset medium 用时 41 分钟、输出 1.48 GB，体积小 22%。"),
+        ("user", "每晚要转 4 路 24 小时，libx265 跑不完。默认用 hevc_videotoolbox。"),
+        ("assistant", "默认 --encoder hevc_videotoolbox，码率上限 2500k；libx265 只留给需要长期存档的片段，手动加 --encoder libx265。转码后先校验时长误差在 1 秒内再删原文件。定时任务每天 01:15 开始。"),
+    ], [
+        ("默认用哪个 --encoder，码率上限多少？", "`默认 --encoder hevc_videotoolbox，码率上限 2500k`"),
+        ("1 小时样例两种方式的耗时和体积？", "`hevc_videotoolbox 用时 3 分 10 秒、输出 1.9 GB`；`libx265 preset medium 用时 41 分钟、输出 1.48 GB`"),
+        ("删原文件前做什么检查？定时任务几点开始？", "`校验时长误差在 1 秒内`；`每天 01:15 开始`"),
+    ], storage="paginated"),
 ]
 
 # Groups that look alike on purpose; FACTS.md lists them so evaluation tasks can test disambiguation.
@@ -538,6 +567,10 @@ CONFUSABLE = [
     ("ID 前缀冲突（同平台）：c0ffee",
      ["c0ffee12-5a8b-4e3f-9d26-1b7c4e0a8f93", "c0ffee34-9d1e-4b72-8a05-3e6f2c8b1d47"],
      "`read c0ffee` 返回 SESSION_AMBIGUOUS（两个都是 Claude Code 的 garden-planner 会话）。"),
+    ("子串陷阱：--encode 和 --encoder",
+     ["01aa4f02-9c31-7e57-a8b6-1d0c5e9f2a84", "019af3b7-5e60-7c18-9d42-8b1e0f6a3c27"],
+     "TRAE 的 weather-bot 讲 `--encode`（卡片图片格式）；Codex 的 infra-notes 讲 `--encoder`（录像转码）。`--encoder` 包含 `--encode`，"
+     "所以搜 `--encode` 两个都命中，搜 `--encoder` 只命中后者。两者都不含 ledger-cli 里的 `--encoding`。"),
     ("同一个目录三个客户端：dotfiles",
      ["session-f27a90bd-4c13-48e5-a0d9-71b6c5e2f308", "e8c4a2f0-1b97-4d53-a6e8-0f3d7b5c9a21", "f4b9e1c6-3d70-4a85-9c2e-7b1d8f0a5e36"],
      "DSH 管 zsh 启动，Claude Code 管 git 别名，AgY（CLI）管 tmux。"),

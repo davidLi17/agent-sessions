@@ -23,6 +23,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -413,7 +414,39 @@ RECOVERY = [
     ("serch 缓存击穿", "CLI_PARSE_ERROR", 2, "子命令是 `search`；拼写接近，B 版直接给出改好的命令"),
     ("rd codex:019ab6c4", "CLI_PARSE_ERROR", 2, "差得较远，B 版只在 `details.suggestions` 里列出候选 `read`，next_command 指向 `--help`，不替调用方改"),
     ("list --limt 5", "CLI_PARSE_ERROR", 2, "选项是 `--limit`"),
+    ("search --encode", "CLI_PARSE_ERROR", 2, "关键词以 `-` 开头，被当成了选项；见下一节"),
 ]
+
+# Keywords that start with "-": the shell-level trap behind round 1's failed runs.
+# command, keyword, code, exit, sessions the B next_command must return, confusable note
+ENC, ENCODER = "01aa4f02-9c31-7e57-a8b6-1d0c5e9f2a84", "019af3b7-5e60-7c18-9d42-8b1e0f6a3c27"
+CSV_FIX, RELEASE = "session-8a3f6e21-0c5d-4b7e-9f42-6d1a8c3e5b90", "01aa1e85-0b39-7c63-a7d4-8f2e6b1c9d70"
+DASH_KEYWORDS = [
+    ("search --encode", "--encode", "CLI_PARSE_ERROR", 2, [ENC, ENCODER],
+     "`--encoder`（{#%s}）包含 `--encode`，会一起命中；只问 `--encode` 时要排除它" % ENCODER),
+    ("search --encoder", "--encoder", "CLI_PARSE_ERROR", 2, [ENCODER], "{#%s} 的 `--encode` 不会被它命中" % ENC),
+    ("search --query --encoder", "--encoder", "CLI_PARSE_ERROR", 2, [ENCODER], "`--query` 和值之间用空格分开也会报错，修法相同"),
+    ("list --title --encode", "--encode", "CLI_PARSE_ERROR", 2, [ENC, ENCODER], "标题里同样是子串关系，两个都命中"),
+    ("search --encoding", "--encoding", "CLI_PARSE_ERROR", 2, [CSV_FIX, RELEASE],
+     "已有会话（ledger-cli）；和 {#%s}、{#%s} 互不命中" % (ENC, ENCODER)),
+]
+GUIDANCE = {"hint", "next_command", "suggestion", "suggestions", "read", "read_args"}
+
+
+def guidance_keys(value):
+    if isinstance(value, dict):
+        return [k for k in value if k in GUIDANCE] + [g for v in value.values() for g in guidance_keys(v)]
+    if isinstance(value, list):
+        return [g for v in value for g in guidance_keys(v)]
+    return []
+
+
+def run_next(home: Path, command: str):
+    """Execute a next_command exactly as printed (it already ends in --json)."""
+    env = {k: v for k, v in os.environ.items() if k not in LEAKY_ENV}
+    env["HOME"] = str(home)
+    p = subprocess.run([sys.executable, "-B", str(CLI), *shlex.split(command)[1:]], capture_output=True, text=True, env=env)
+    return p.returncode, json.loads(p.stdout)
 
 
 def fact_tokens(answer):
@@ -421,7 +454,9 @@ def fact_tokens(answer):
 
 
 def verify(home: Path = HOME) -> tuple[list[str], dict]:
-    """Every spec session is listed with its title and workspace, and every backticked fact is in its text."""
+    """Every spec session is listed with its title and workspace, every backticked fact is in its text, and every
+    error command fails the same way in both modes (B with a next step, A without; dash rows: B's step finds the
+    expected sessions). Returns (problems, {"sessions": ..., "errors": ...})."""
     problems, rows = [], {}
     listing = cli(home, "list", "--limit", "500")
     if listing.get("status") != "ok" or listing.get("failed_platforms"):
@@ -448,16 +483,34 @@ def verify(home: Path = HOME) -> tuple[list[str], dict]:
                 if token not in body:
                     problems.append(f"{key} fact token not in session text: {token!r}")
         rows[key] = {**row, "messages": out["session"]["messages"]}
-    for command, code, exit_code, _ in RECOVERY:
-        for plain in (False, True):
-            out = cli(home, *command.split(), plain=plain)
-            got = (out.get("error", {}).get("code"), out["_exit"], "next_command" in out.get("error", {}))
-            if got != (code, exit_code, not plain):
-                problems.append(f"`{command}` (plain={plain}) gave code/exit/has-next {got}, expected {(code, exit_code, not plain)}")
+    errors = {}
+    expected_hits = {command: hits for command, _, _, _, hits, _ in DASH_KEYWORDS}
+    checks = [(c, code, ex) for c, code, ex, _ in RECOVERY] + [(c, code, ex) for c, _, code, ex, _, _ in DASH_KEYWORDS]
+    for command, code, exit_code in checks:
+        if command in errors:
+            continue
+        b, a = cli(home, *command.split()), cli(home, *command.split(), plain=True)
+        result = {"B": (b.get("error", {}).get("code"), b["_exit"]), "A": (a.get("error", {}).get("code"), a["_exit"]),
+                  "next": b.get("error", {}).get("next_command")}
+        for mode in ("B", "A"):
+            if result[mode] != (code, exit_code):
+                problems.append(f"`{command}` {mode} gave {result[mode]}, expected {(code, exit_code)}")
+        if not result["next"]:
+            problems.append(f"`{command}` B has no next_command")
+        leaks = guidance_keys(a) + [w for w in ("--query=", "--title=") if w in json.dumps(a, ensure_ascii=False)]
+        if leaks:
+            problems.append(f"`{command}` A leaks guidance: {leaks}")
+        if command in expected_hits and result["next"]:
+            exit_next, out = run_next(home, result["next"])
+            rows_next = out.get("results", out.get("sessions", []))
+            result["hits"] = [r["session_id"] for r in rows_next]
+            if exit_next != 0 or not out.get("ok") or set(result["hits"]) != set(expected_hits[command]):
+                problems.append(f"`{command}` B next `{result['next']}` gave exit {exit_next}, hits {result['hits']}")
+        errors[command] = result
     extra = set(listed) - {(s["platform"], s["id"]) for s in SPEC.SESSIONS}
     if extra:
         problems.append(f"unexpected sessions listed: {sorted(extra)}")
-    return problems, rows
+    return problems, {"sessions": rows, "errors": errors}
 
 
 STORAGE = {
@@ -471,7 +524,8 @@ STORAGE = {
 }
 
 
-def render_facts(rows) -> str:
+def render_facts(data) -> str:
+    rows, errors = data["sessions"], data["errors"]
     sessions = sorted(SPEC.SESSIONS, key=lambda s: rows[(s["platform"], s["id"])]["last_activity"])
     number = {s["id"]: i for i, s in enumerate(sessions, 1)}
     counts = {p: sum(s["platform"] == p for s in sessions) for p in LABEL}
@@ -515,18 +569,37 @@ def render_facts(rows) -> str:
         "",
         "## 适合出报错恢复题的操作",
         "",
-        "下面每条命令都会稳定地报错，错误码和退出码在两种模式下相同（生成时逐条实测）。B 版（默认）在 `hint` / `next_command` 里给出下一步，"
+        "下面每条命令都会稳定地报错，两种模式的错误码和退出码都是生成时实测的。B 版（默认）在 `hint` / `next_command` 里给出下一步，"
         "拼写错误还会在 `details.suggestions` 里列出候选；A 版（`AGENT_SESSIONS_PLAIN_ERRORS=1`）只给错误码、错误信息和事实性的 details。",
         "",
-        "| 命令 | 错误码 | 退出码 | 能恢复到的目标 |",
+        "| 命令 | B 版错误码 / 退出码 | A 版错误码 / 退出码 | 能恢复到的目标 |",
         "|-|-|-|-|",
     ]
     by_id = {s["id"]: s for s in sessions}
     def fill(note):
         note = re.sub(r"\{#([^}]+)\}", lambda m: f"#{number[m[1]]}", note)
         return re.sub(r"\{messages:([^}]+)\}", lambda m: str(rows[(by_id[m[1]]["platform"], m[1])]["messages"]), note)
-    for command, code, exit_code, note in RECOVERY:
-        out.append(f"| `{command}` | {code} | {exit_code} | {fill(note)} |")
+    def modes(command):
+        return [f"{errors[command][m][0]} / {errors[command][m][1]}" for m in ("B", "A")]
+    for command, _, _, note in RECOVERY:
+        b, a = modes(command)
+        out.append(f"| `{command}` | {b} | {a} | {fill(note)} |")
+    out += [
+        "",
+        "## 以 `-` 开头的关键词",
+        "",
+        "关键词以 `-` 开头时（比如 `--encode`），命令行解析会把它当成选项，搜索根本没有执行。B 版报错的 next_command 把关键词用 `=` "
+        "接在 `--query` 或 `--title` 后面，照着执行就能搜到；A 版只在 `details` 里写出出问题的参数（`argument`，以及 `--query` / `--title` "
+        "后面那个值 `value`），不给写法。下表每一行都是生成时实测的：两种模式的错误码和退出码，以及照 B 版 next_command 执行后命中的会话。",
+        "",
+        "| 关键词 | 触发命令 | B 版错误码 / 退出码 | A 版错误码 / 退出码 | B 版 next_command | 命中的会话 | 易混项 |",
+        "|-|-|-|-|-|-|-|",
+    ]
+    for command, keyword, _, _, _, note in DASH_KEYWORDS:
+        b, a = modes(command)
+        hits = "、".join(f"#{n}" for n in sorted(number[h] for h in errors[command]["hits"]))
+        shown = errors[command]["next"].removesuffix(" --json")
+        out.append(f"| `{keyword}` | `{command}` | {b} | {a} | `{shown}` | {hits} | {fill(note)} |")
     out += [
         "",
         "## 会话明细",
@@ -558,13 +631,13 @@ def main():
         sys.exit("need the zstd command (or Python 3.14+) for the DSH logs")
     if not a.check:
         build(HOME)
-    problems, rows = verify(HOME)
+    problems, data = verify(HOME)
     if problems:
         print("\n".join(problems), file=sys.stderr)
         sys.exit(1)
     if not a.check:
-        (HERE / "demo-home" / "FACTS.md").write_text(render_facts(rows), encoding="utf-8")
-    print(f"ok: {len(rows)} sessions verified" + ("" if a.check else f"; wrote {HOME.relative_to(REPO)} and FACTS.md"))
+        (HERE / "demo-home" / "FACTS.md").write_text(render_facts(data), encoding="utf-8")
+    print(f"ok: {len(data['sessions'])} sessions and {len(data['errors'])} error commands verified" + ("" if a.check else f"; wrote {HOME.relative_to(REPO)} and FACTS.md"))
 
 
 if __name__ == "__main__":
