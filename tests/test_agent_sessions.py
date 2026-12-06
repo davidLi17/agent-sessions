@@ -30,7 +30,12 @@ FAKE = textwrap.dedent('''
     argv = sys.argv[1:]
     cmd = argv[0]
     def opt(name, default=None):
-        return argv[argv.index(name) + 1] if name in argv else default
+        for i, token in enumerate(argv):
+            if token == name:
+                return argv[i + 1]
+            if token.startswith(name + "="):
+                return token[len(name) + 1:]
+        return default
     if cmd == "read":
         sid = opt("--session")
         hits = [s for s in spec["sessions"] if s["id"].startswith(sid)]
@@ -61,7 +66,9 @@ FAKE = textwrap.dedent('''
         sys.exit(1 if spec.get("partial") else 0)
     if cmd == "list":
         key = spec.get("list_key", "results")
-        print(json.dumps({key: [{"id": s["id"], "title": s["title"], "last_activity": s["last"]} for s in spec["sessions"]]}))
+        title = (opt("--title") or "").lower()
+        print(json.dumps({key: [{"id": s["id"], "title": s["title"], "last_activity": s["last"]}
+                                for s in spec["sessions"] if title in s["title"].lower()]}))
     if cmd == "doctor":
         print(json.dumps({"root": "fake history", "warnings": []}))
 ''')
@@ -272,6 +279,9 @@ ERROR_CASES = [
     (["list", "-p", "agy"], "BACKEND_UNAVAILABLE", 1),
     (["read", "agy:missing"], "BACKEND_MISSING", 1),
     (["list", "--json", "--text"], "CLI_PARSE_ERROR", 2),
+    (["search", "--encode"], "CLI_PARSE_ERROR", 2),
+    (["search", "--query", "--encode"], "CLI_PARSE_ERROR", 2),
+    (["list", "--title", "--encode"], "CLI_PARSE_ERROR", 2),
 ]
 
 
@@ -556,6 +566,89 @@ class PlainErrors(Base):
             out = json.loads(self.invoke(["search", "nothing-matches", "-p", "dsh", "--json"])[1])
         self.assertEqual(out["status"], "ok")
         self.assertIn("next_command", out)
+
+
+class DashKeywords(Base):
+    """Free-text values that start with "-": B hands back a command that runs, A states only facts."""
+
+    def setUp(self):
+        super().setUp()
+        self.only("dsh", "codex")
+        self.fake("dsh", {"sessions": [
+            {"id": "session-enc", "title": "thumbnail --encode flag", "last": "2026-12-05T09:00:00+08:00", "messages": msgs("added --encode webp")},
+            {"id": "session-race", "title": "go tests", "last": "2026-12-04T09:00:00+08:00", "messages": msgs("run go test -race ./...")}]})
+        self.fake("codex", {"list_key": "sessions", "sessions": [
+            {"id": "c-encoder", "title": "nvr --encoder", "last": "2026-12-05T20:00:00+08:00", "messages": msgs("pick --encoder hevc")}]})
+
+    def invoke(self, argv, plain=False):
+        with patch.dict(AS.os.environ, {AS.PLAIN_ERRORS_ENV: "1"} if plain else {}):
+            return Output.invoke(self, argv)
+
+    CASES = [
+        # argv, facts expected in details, sessions the repaired command must return
+        (["search", "--encode"], {"argument": "--encode"}, {"session-enc", "c-encoder"}),
+        (["search", "--encoder", "-p", "codex"], {"argument": "--encoder"}, {"c-encoder"}),
+        (["-p", "dsh", "search", "-race"], {"argument": "-race"}, {"session-race"}),
+        (["search", "--query", "--encoder"], {"argument": "--query", "value": "--encoder"}, {"c-encoder"}),
+        (["search", "--limit", "5", "--", "--encode"], {"argument": "--json"}, {"session-enc", "c-encoder"}),
+        (["search", "webp", "--title", "--encode"], {"argument": "--title", "value": "--encode"}, {"session-enc"}),
+        (["list", "--title", "--encode"], {"argument": "--title", "value": "--encode"}, {"session-enc", "c-encoder"}),
+    ]
+
+    def test_b_next_command_runs_and_returns_the_sessions(self):
+        for argv, facts, expected in self.CASES:
+            with self.subTest(argv=argv):
+                exit_code, stdout, _ = self.invoke([*argv, "--json"])
+                err = json.loads(stdout)["error"]
+                self.assertEqual((exit_code, err["code"]), (2, "CLI_PARSE_ERROR"))
+                self.assertEqual({k: err["details"][k] for k in facts}, facts)
+                self.assertIn(f"`{err['next_command']}`", err["hint"])
+                self.assertIn("=", err["next_command"])
+                exit_code, stdout, _ = self.invoke(shlex.split(err["next_command"])[1:])
+                out = json.loads(stdout)
+                self.assertEqual((exit_code, out["ok"]), (0, True))  # "partial" only because 3 platforms are absent here
+                self.assertTrue(all(p["ok"] for p in out["platforms"] if p["platform"] in ("dsh", "codex")))
+                rows = out["results"] if out["command"] == "search" else out["sessions"]
+                self.assertEqual({r["session_id"] for r in rows}, expected)
+
+    def test_a_keeps_only_code_message_and_facts(self):
+        for argv, facts, _ in self.CASES:
+            for fmt in ("--json", "--text"):
+                with self.subTest(argv=argv, fmt=fmt):
+                    exit_code, stdout, stderr = self.invoke([*argv, fmt], plain=True)
+                    self.assertEqual(exit_code, 2)
+                    text = stdout + stderr
+                    for leak in ("--query=", "--title=", "Run `", "Hint", "Next", "agent-sessions search --", "agent-sessions list --"):
+                        self.assertNotIn(leak, text)
+                    if fmt == "--json":
+                        err = json.loads(stdout)["error"]
+                        self.assertEqual(set(err), {"code", "message", "details"})
+                        self.assertEqual(guidance_paths(err), [])
+                        self.assertEqual({k: err["details"][k] for k in facts}, facts)
+                    else:
+                        self.assertEqual(stderr.count("\n"), 1)
+
+    def test_quoting_paging_and_untouched_paths(self):
+        self.fake("dsh", {"include_total": True, "sessions": [
+            {"id": f"s{i}", "title": "t", "last": f"2026-12-0{i + 1}T00:00:00+08:00", "messages": msgs("x --encode y; rm -$x")} for i in range(3)]})
+        # shell metacharacters survive the round trip through shlex
+        err = json.loads(self.invoke(["search", "-$x", "-p", "dsh", "--json"])[1])["error"]
+        self.assertEqual(err["next_command"], "agent-sessions search '--query=-$x' -p dsh --json")
+        self.assertEqual(json.loads(self.invoke(shlex.split(err["next_command"])[1:])[1])["returned"], 3)
+        # paging a dash keyword keeps it attached with "="
+        out = json.loads(self.invoke(["search", "--query=--encode", "-p", "dsh", "--limit", "1", "--title=-t", "--json"])[1])
+        self.assertIn("--query=--encode", out["next_command"])
+        self.assertIn("--title=-t", out["next_command"])
+        page2 = json.loads(self.invoke(shlex.split(out["next_command"])[1:])[1])
+        self.assertEqual((page2["ok"], page2["offset"], page2["returned"]), (True, 1, 1))
+        # ordinary typos and options without a value keep their earlier handling
+        for argv, expected_next in ((["search", "x", "--limt", "2"], "agent-sessions search x --limit 2 --json"),
+                                    (["search", "x", "--title", "--json"], "agent-sessions search --help --json"),
+                                    (["read", "--foo"], "agent-sessions read --help --json")):
+            with self.subTest(argv=argv):
+                err = json.loads(self.invoke([*argv, "--json"])[1])["error"]
+                self.assertEqual(err["next_command"], expected_next)
+                self.assertNotIn("starts with a dash", err["hint"])
 
 
 class Skill(unittest.TestCase):

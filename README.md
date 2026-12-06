@@ -16,7 +16,7 @@
 
 ## 三条命令跑通演示
 
-不用安装，也不读你自己的历史。仓库里带了一套虚构会话库（33 个会话，按五个客户端各自的真实存储格式存放）和一份性能对比脚本，需要 Python 3.10+ 和 `zstd` 命令：演示在 Python 3.14+ 上可以不装 zstd，性能对比要运行的两个旧提交读 DSH 一定要用它。
+不用安装，也不读你自己的历史。仓库里带了一套虚构会话库（35 个会话，按五个客户端各自的真实存储格式存放）和一份性能对比脚本，需要 Python 3.10+ 和 `zstd` 命令：演示在 Python 3.14+ 上可以不装 zstd，性能对比要运行的两个旧提交读 DSH 一定要用它。
 
 ```bash
 git clone https://github.com/davidLi17/agent-sessions && cd agent-sessions
@@ -72,6 +72,7 @@ agent-sessions read <会话ID>                    # 默认读前 4 条和后 8 �
 agent-sessions read agy:2876e311 --offset 20 --limit 20
 agent-sessions search "CDN" --limit 5           # 五个平台一起搜
 agent-sessions search "hint" -p agy,codex --since 2026-12-01
+agent-sessions search --query=--encode          # 关键词以 - 开头时，用 = 接在 --query 后面
 agent-sessions list --workspace ~/code/my-app   # 某个目录下最近的会话
 agent-sessions doctor                           # 检查各平台数据目录
 ```

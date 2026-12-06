@@ -445,13 +445,29 @@ def fan_out(jobs: dict[str, list[str]]) -> dict[str, dict]:
         return {n: f.result() for n, f in futures.items()}
 
 
+# Options that take free text, which may itself start with "-" (a keyword such as --encode).
+FREE_TEXT_FLAGS = ("--query", "--title", "--workspace")
+
+
+def opt_value(flag: str, value) -> list[str]:
+    """`flag value`, or `flag=value` when the value starts with "-" so argparse cannot take it for an option."""
+    value = str(value)
+    return [f"{flag}={value}"] if value.startswith("-") else [flag, value]
+
+
+def query_tokens(query) -> list[str]:
+    """The search keyword as public command tokens: positional, or `--query=...` when it starts with "-"."""
+    query = str(query)
+    return [f"--query={query}"] if query.startswith("-") else [query]
+
+
 def filter_args(name: str, a) -> list[str]:
     b = BACKENDS[name]
     argv = []
     if getattr(a, "title", None):
-        argv += ["--title", a.title]
+        argv += opt_value("--title", a.title)
     if getattr(a, "workspace", None):
-        argv += [b["workspace_flag"], a.workspace]
+        argv += opt_value(b["workspace_flag"], a.workspace)
     if getattr(a, "since", None):
         argv += ["--since", bound_time(a.since)]
     if getattr(a, "until", None):
@@ -644,7 +660,7 @@ def cmd_search(a):
     per = str(a.limit + a.offset)
     jobs = {}
     for n in names:
-        argv = ["search", "--query", a.query, "--group-by-session", "--limit", per,
+        argv = ["search", *opt_value("--query", a.query), "--group-by-session", "--limit", per,
                 "--max-chars", str(a.max_chars), *filter_args(n, a)]
         if a.full_scan:
             argv += BACKENDS[n]["search_extra"]
@@ -677,10 +693,10 @@ def cmd_search(a):
             "matched_sessions": matched, "limit": a.limit, "has_more": more, "next_offset": next_offset,
             "results": page, "platforms": status, **platform_summary(status, a)}
     if next_offset is not None:
-        tokens = ["search", a.query, "--offset", next_offset, "--limit", a.limit, "--max-chars", a.max_chars]
+        tokens = ["search", *query_tokens(a.query), "--offset", next_offset, "--limit", a.limit, "--max-chars", a.max_chars]
         for key in ("platform", "title", "workspace", "since", "until"):
             if getattr(a, key, None):
-                tokens += ["--" + key, getattr(a, key)]
+                tokens += opt_value("--" + key, getattr(a, key))
         if not a.full_scan:
             tokens.append("--recent-only")
         out["next_command"] = public_command(tokens, a)
@@ -1365,6 +1381,81 @@ def confident(ranked: list[tuple[str, float]]) -> bool:
     return len(ranked) == 1 or ranked[0][1] - ranked[1][1] >= SUGGEST_MIN_LEAD
 
 
+def quiet_parse(argv: list[str]):
+    """parse_known_args on a fresh parser; (None, []) if it fails for any other reason."""
+    Parser._repairing = True
+    try:
+        return build_parser().parse_known_args(argv)
+    except (CliError, SystemExit):
+        return None, []
+    finally:
+        Parser._repairing = False
+
+
+def runnable(argv: list[str]) -> bool:
+    ns, extras = quiet_parse(argv)
+    if ns is None or extras or ("--json" in argv and "--text" in argv):
+        return False
+    if ns.command == "search":
+        query = ns.query_named if ns.query_named is not None else ns.query
+        return bool(query and query.strip()) and (ns.query is None or ns.query_named is None)
+    return ns.command is not None
+
+
+def dash_value_repair(parser, message: str, argv: list[str]):
+    """A free-text value starting with "-" that argparse took for an option.
+
+    Returns (corrected argv, facts for details, hint template) or None. Three shapes:
+      search --encode              the keyword was read as an unknown option
+      search -- --encode --json    options after the separator were read as part of the query
+      list --title --encode        the flag was left without a value
+    The fix attaches the value with "=" (`--query=--encode`), which argparse never splits. It is offered only
+    when the corrected command parses into something runnable.
+    """
+    if getattr(Parser, "_repairing", False) or not argv or "-h" in argv or "--help" in argv:
+        return None
+    expected = re.fullmatch(r"argument (\S+): expected one argument", message)
+    if expected:
+        flag = expected[1]
+        if flag not in FREE_TEXT_FLAGS:
+            return None
+        known = set(parser._option_string_actions)
+        for i, token in enumerate(argv[:-1]):
+            value = argv[i + 1]
+            if token == flag and value.startswith("-") and value != "--" and value not in known:
+                fixed = argv[:i] + [f"{flag}={value}"] + argv[i + 2:]
+                if runnable(fixed):
+                    return (fixed, {"value": value},
+                            f"`{value}` starts with a dash, so {flag} got no value. Attach it with `=`: `{{command}}`.")
+                return None
+        return None
+    if not message.startswith("unrecognized arguments:"):
+        return None
+    ns, extras = quiet_parse(argv)
+    if ns is None or ns.command != "search" or not extras or "search" not in argv:
+        return None
+    start = argv.index("search")
+    if ns.query is None and ns.query_named is None:
+        token = next((t for t in extras if t.startswith("-") and t != "--"), None)
+        if token is None or token not in argv[start + 1:]:
+            return None
+        i = argv.index(token, start + 1)
+        fixed = argv[:i] + [f"--query={token}"] + argv[i + 1:]
+        facts = {"argument": token}
+        hint = f"`{token}` starts with a dash, so it was read as an option. To search for it, pass it with `--query=`: `{{command}}`."
+    elif "--" in argv[start + 1:]:
+        sep = argv.index("--", start + 1)
+        if sep + 1 >= len(argv) or argv[sep + 1] != ns.query:
+            return None
+        fixed = argv[:sep] + [f"--query={ns.query}"] + argv[sep + 2:]
+        facts = {"argument": extras[0]}
+        hint = (f"Everything after `--` is read as the query, so `{extras[0]}` was not taken as an option. "
+                f"Pass the query with `--query=` instead: `{{command}}`.")
+    else:
+        return None
+    return (fixed, facts, hint) if runnable(fixed) else None
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message):
         missing = "the following arguments are required" in message
@@ -1384,6 +1475,14 @@ class Parser(argparse.ArgumentParser):
             elif "action" in message:
                 command = "agent-sessions skill install"
         else:
+            raw = list(getattr(Parser, "_argv", None) or [])
+            repair = dash_value_repair(self, message, raw)
+            if repair:
+                fixed, facts, hint = repair
+                details.update(facts)
+                command = public_command(fixed, argparse.Namespace(json="--json" in raw))
+                raise CliError(code, message, hint=hint.format(command=command), next_command=command,
+                               details=details, exit_code=2)
             bad = re.search(r"invalid choice: '([^']+)'|unrecognized arguments: (\S+)", message)
             if bad:
                 token = next(g for g in bad.groups() if g)

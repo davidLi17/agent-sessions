@@ -37,6 +37,7 @@ Windows 在仓库目录执行 `python -B scripts/agent_sessions.py skill install
 ### 搜索：`search`
 
 - 把描述提炼成 1～3 个有辨识度的关键词（项目名、工具名、报错、核心名词）分别搜，按会话 ID 合并。搜索是字面匹配，相关性靠读片段判断。
+- 关键词以 `-` 开头（比如命令行参数 `--encode`）时写成 `search --query=--encode`；直接写 `search --encode` 会被当成未知选项。`--title`、`--workspace` 的值以 `-` 开头时同样用 `=` 连接。
 - 用 `-p dsh,agy`、`--workspace <路径>`、`--title`、`--since 2026-12-01`、`--until` 缩小范围。`--since` 含下界，`--until` 不含，时区按 Asia/Shanghai。
 - 默认全量扫描，五个平台并发；只想快速看最近的会话时加 `--recent-only`，代价是可能漏掉较早的会话。
 - 末尾 `platforms` 汇总每个平台的命中数、耗时和告警；带 `*` 或 `partial: true` 表示该平台有部分会话读不到正文，汇报覆盖范围时要说明。
