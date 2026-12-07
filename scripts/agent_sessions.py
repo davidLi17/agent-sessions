@@ -1578,8 +1578,10 @@ def build_parser() -> argparse.ArgumentParser:
     l.add_argument("--limit", type=argument_type("--limit", pos_int), default=10)
 
     s = sub.add_parser("search", help="keyword search across platforms (full scan)")
-    s.add_argument("query", nargs="?")
-    s.add_argument("--query", dest="query_named", help="named alias for the query")
+    s.add_argument("query", nargs="?",
+                   help="keyword; quote multi-word queries, and use --query=VALUE if it starts with '-'")
+    s.add_argument("--query", dest="query_named",
+                   help="named alias for the query; write --query=--encode for keywords starting with '-'")
     common(s)
     s.add_argument("--limit", type=argument_type("--limit", pos_int), default=10)
     s.add_argument("--offset", type=argument_type("--offset", nonneg_int), default=0)

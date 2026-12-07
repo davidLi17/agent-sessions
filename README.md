@@ -97,6 +97,16 @@ $ AGENT_SESSIONS_PLAIN_ERRORS=1 agent-sessions serch CDN --limit 1
 ✗ argument command: invalid choice: 'serch' (choose from 'doctor', 'list', 'search', 'read', 'skill')
 ```
 
+## 评测：报错里写明下一步，对 Agent 有多大帮助
+
+用上面这个开关做了两轮 A/B 评测，评测框架、任务集、trace 和报告都在 [agent-harness-eval](https://github.com/davidLi17/agent-harness-eval)。被测 Agent 是 headless 的 Claude Code，只能调用 agent-sessions，数据全部来自 `fixtures/demo-home/`。两轮共 330 次正式运行，越权调用为 0。
+
+- **完成率分不出高下。** Sonnet 和 Haiku 在两个版本上都全部答对，差别都在过程里。
+- **建议命令写错了，弱模型会照抄。** next_command 指错目标或丢了参数时，Haiku 照抄了 30%（8/27），Sonnet 22%（6/27）。所以这里的建议命令宁可不给，也不能给错。
+- **评测找到并验证了一个缺陷。** 以 `-` 开头的关键词原来怎么写都搜不到（`--query=` 也会在传给后端时被拆开）。修复后，Haiku 做这类题的平均调用从 5.17 次降到 3.50 次，token 少 40%。第一轮评测用的版本打了 tag `eval-round1`。
+
+已知问题：多个关键词不加引号直接写在 `search` 后面时，报错只指向 `--help`，还没有像 `-` 开头的关键词那样直接给出加引号的写法。
+
 ## 支持的平台与数据目录
 
 | 平台 | 默认数据目录 |
