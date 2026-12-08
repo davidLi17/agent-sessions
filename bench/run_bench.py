@@ -28,7 +28,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 BEFORE, AFTER = "5695d65", "6acb312"
 # Variables that would point a backend somewhere other than the synthetic HOME.
-LEAKY_ENV = ("DSH_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "TRAECLI_HOME", "TRAE_HOME", "AGY_HOME",
+LEAKY_ENV = ("DSH_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "AGY_HOME",
              "AGENT_SESSIONS_BACKENDS", "AGENT_SESSIONS_PLAIN_ERRORS")
 
 

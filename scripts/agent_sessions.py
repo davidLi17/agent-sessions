@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""agent-sessions: one read-only entry for DSH / Codex / Claude Code / TRAE / AgY history.
+"""agent-sessions: one read-only entry for DSH / Codex / Claude Code / AgY history.
 
 Thin dispatcher. Each platform keeps its own parser (sessions.py inside its
 *-session-context skill); this file only fans out, maps arguments, and
@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import difflib
+import importlib.util
 import json
 import os
 import re
@@ -26,6 +27,9 @@ from pathlib import Path
 HOME = Path.home()
 WINDOWS = os.name == "nt"
 SKILL_ROOT = Path(__file__).resolve().parent.parent
+_conversation_spec = importlib.util.spec_from_file_location('conversation', Path(__file__).with_name('conversation.py'))
+CONVERSATION = importlib.util.module_from_spec(_conversation_spec)
+_conversation_spec.loader.exec_module(CONVERSATION)
 # Backends bundled next to this file (repo layout: <root>/scripts/agent_sessions.py + <root>/backends/<name>/sessions.py)
 # win over the per-platform skills installed under ~/.codex or ~/.agents. AGENT_SESSIONS_BACKENDS overrides both.
 BUNDLED = Path(os.environ.get("AGENT_SESSIONS_BACKENDS") or SKILL_ROOT / "backends")
@@ -39,7 +43,7 @@ def backend_script(name: str, installed: str) -> Path:
 TZ = dt.timezone(dt.timedelta(hours=8))  # Asia/Shanghai, matches every backend's default
 BIG = "1000000"  # "scan everything" for backends that cap sessions/messages by default
 BACKEND_TIMEOUT = 180
-SCHEMA_VERSION = "agent-sessions/2"
+SCHEMA_VERSION = "agent-sessions/3"
 
 # name -> backend description. `flags` lists optional capabilities of that script.
 BACKENDS = {
@@ -48,7 +52,7 @@ BACKENDS = {
         "script": backend_script("dsh", ".codex/skills/dsh-session-context/scripts/sessions.py"),
         "workspace_flag": "--workspace",
         "search_extra": [],
-        "read_flags": {"head", "tail"},
+        "read_flags": {"head", "tail", "char_offset"},
         "list_key": "results",
         "doctor": False,
     },
@@ -70,15 +74,6 @@ BACKENDS = {
         "list_key": "results",
         "doctor": True,
     },
-    "trae": {
-        "label": "TRAE",
-        "script": backend_script("trae", ".codex/skills/traex-session-context/scripts/sessions.py"),
-        "workspace_flag": "--cwd",
-        "search_extra": ["--max-sessions", BIG, "--max-messages", BIG],
-        "read_flags": {"head", "tail", "ordinal", "char_offset", "commentary"},
-        "list_key": "sessions",
-        "doctor": True,
-    },
     "agy": {
         "label": "AgY",
         "script": backend_script("agy", ".agents/skills/agy-session-context/scripts/sessions.py"),
@@ -89,12 +84,11 @@ BACKENDS = {
         "doctor": True,
     },
 }
-ALIASES = {"traex": "trae", "trae-cli": "trae", "antigravity": "agy", "claude": "claude-code", "cc": "claude-code"}
+ALIASES = {"antigravity": "agy", "claude": "claude-code", "cc": "claude-code"}
 SKILL_TARGETS = {
     "dsh": {"roots": (".dsh",), "skills_dir": ".dsh/skills"},
     "codex": {"roots": (".codex",), "skills_dir": ".codex/skills"},
     "claude-code": {"roots": (".claude",), "skills_dir": ".claude/skills"},
-    "trae": {"roots": (".trae",), "skills_dir": ".trae/skills"},
     "agy": {"roots": (".gemini/antigravity", ".gemini/antigravity-cli", ".agents"), "skills_dir": ".agents/skills"},
 }
 
@@ -119,6 +113,9 @@ HINTS = {
     "READ_OUT_OF_RANGE": ("Read a valid page", "read --help"),
     "SESSION_NOT_FOUND": ("Search for the session", "list"),
     "SESSION_AMBIGUOUS": ("Pick a full session ID", "list"),
+    "SESSION_IDENTITY_UNCONFIRMED": ("Locate the session again", "list"),
+    "EXPORT_INCOMPLETE": ("Inspect the available source", "doctor"),
+    "EXPORT_WRITE_FAILED": ("Choose a new writable output file", "export --help"),
     "BACKEND_MISSING": ("Check the backend installation", "doctor"),
     "BACKEND_TIMEOUT": ("Check the backend or increase AGENT_SESSIONS_TIMEOUT", "doctor"),
     "BACKEND_ERROR": ("Check the backend", "doctor"),
@@ -192,7 +189,7 @@ def retry_command(a, omit=(), updates=None) -> str:
 def to_error_payload(err, a, argv) -> dict:
     lead, fallback = HINTS[err.code]
     sub = getattr(a, "command", None)
-    if fallback == "--help" and sub in ("read", "search", "list", "doctor", "skill"):
+    if fallback == "--help" and sub in ("read", "search", "list", "doctor", "skill", "export"):
         fallback = sub + " --help"
     command = err.next_command
     if command is None and err.code == "CLI_INPUT_ERROR" and getattr(a, "_argv", None):
@@ -277,7 +274,7 @@ def iso_time(value) -> str | None:
 
 
 def bound_time(value: str | None) -> str | None:
-    """CLI --since/--until -> full ISO with timezone (Codex/TRAE require one)."""
+    """CLI --since/--until -> full ISO with timezone (Codex requires one)."""
     if not value:
         return None
     v = value.strip()
@@ -684,6 +681,24 @@ def cmd_search(a):
         status.append(platform_status(n, r, {"matched_sessions": first(d, "matched_sessions", "total_matched_sessions", "total", "total_matches"), "returned": len(items)}, a))
     results.sort(key=sort_key, reverse=True)
     page = results[a.offset: a.offset + a.limit]
+    # Resolve ordinals to sections inside this CLI call, never ask the Agent to count.
+    def attach_sections(row):
+        if not row["snippets"]:
+            return
+        try:
+            c = load_conversation(row["platform"], row["session_id"], a)
+            by_index = {m["index"]: m["section"] for m in c["messages"]}
+            for snippet in row["snippets"]:
+                snippet["section"] = by_index.get(snippet["index"])
+                if snippet["section"] is not None:
+                    snippet["read_section"] = public_command(["read", f"{row['platform']}:{row['session_id']}",
+                                                              "--section", snippet["section"]], a)
+        except CliError as err:
+            for snippet in row["snippets"]:
+                snippet["section"] = None
+            row["section_warning"] = {"code": err.code, "message": err.message}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(attach_sections, page))
     known = all(p["ok"] and p.get("matched_sessions") is not None for p in status)
     matched = sum(p["matched_sessions"] for p in status) if known else None
     more = len(results) > a.offset + a.limit or any((p.get("matched_sessions") or 0) > p.get("returned", 0) for p in status if p["ok"])
@@ -814,102 +829,173 @@ def read_range_error(name, sid, a, total, message):
                     details={"total_messages": total}, exit_code=2)
 
 
+def load_conversation(name, sid, a):
+    """Scan internally once for a complete directory; only selected bodies reach the caller."""
+    argv = ["read", "--session", sid, "--offset", "0", "--limit", "2147483647",
+            "--max-chars", "2147483647"]
+    if "commentary" in BACKENDS[name]["read_flags"]:
+        argv.append("--commentary")
+    r = run_backend(name, argv)
+    if not r["ok"]:
+        raise backend_error(name, r, a, sid)
+    d = r["data"]
+    meta = d.get("session") if isinstance(d.get("session"), dict) else d
+    if first(meta, "session_id", "id") != sid:
+        raise CliError("SESSION_IDENTITY_UNCONFIRMED", "Session identity changed while reading",
+                       details={"platform": name, "session_id": sid}, exit_code=3)
+    messages = [norm_message(m) for m in d.get("messages") or []
+                if m.get("role") in ("user", "assistant")]
+    warnings = diagnostics(d.get("warnings"), a=a)
+    errors = diagnostics(d.get("errors"), "BACKEND_ERROR", a)
+    source = d.get("source") or {}
+    coverage = d.get("coverage") or {}
+    source_complete = not (r.get("partial") or d.get("partial") or errors
+                           or source.get("source_complete") is False
+                           or coverage.get("complete") is False
+                           or coverage.get("total_is_exact") is False
+                           or any(m.get("truncated") or m.get("char_offset") for m in messages)
+                           or (total_of(d) is not None and total_of(d) != len(messages)))
+    directory = CONVERSATION.make_sections(messages)
+    for section in directory:
+        section["read_command"] = public_command(["read", f"{name}:{sid}", "--section", section["section"]], a)
+    return dict(data=d, meta=meta, messages=messages, directory=directory, warnings=warnings,
+                errors=errors, source_complete=source_complete)
+
+
+def section_selection(value, conversation, a):
+    try:
+        return CONVERSATION.select_sections(value, conversation["directory"])
+    except (ValueError, IndexError) as err:
+        code = "READ_OUT_OF_RANGE" if isinstance(err, IndexError) else "CLI_INPUT_ERROR"
+        raise CliError(code, str(err), details={"argument": "--section",
+                       "available_sections": [row["section"] for row in conversation["directory"]]},
+                       next_command=public_command(["read", a.session], a), exit_code=2) from err
+
+
+def validate_read_selection(a):
+    section = getattr(a, "section", None)
+    if a.head == 0 and a.tail == 0:
+        raise CliError("CLI_INPUT_ERROR", "--head and --tail cannot both be zero", exit_code=2)
+    if (section is not None and any(v is not None for v in (a.head, a.tail, a.offset, a.limit, a.ordinal, a.char_offset))
+            or (a.head is not None or a.tail is not None) and any(v is not None for v in (a.offset, a.limit, a.ordinal, a.char_offset))
+            or a.ordinal is not None and (a.offset is not None or a.limit is not None)):
+        raise CliError("CLI_INPUT_ERROR", "Choose one of --section, --head/--tail, --offset/--limit or --ordinal", exit_code=2)
+    if a.char_offset is not None and a.ordinal is None and a.limit != 1:
+        raise CliError("CLI_INPUT_ERROR", "--char-offset requires --ordinal or --offset with --limit 1", exit_code=2)
+
+
 def cmd_read(a):
     parse_platforms(a.platform)
-    if a.head == 0 and a.tail == 0:
-        raise CliError("CLI_INPUT_ERROR", "--head and --tail cannot both be zero", exit_code=2,
-                       details={"argument": "--head/--tail"}, next_command=public_command(["read", a.session, "--head", 4, "--tail", 8], a))
+    validate_read_selection(a)
     forced, input_sid = split_platform_id(a.session)
     if forced:
         check_read_options(forced, input_sid, a)
-    elif len(parse_platforms(a.platform)) == 1:
-        check_read_options(parse_platforms(a.platform)[0], input_sid, a)
     name, sid, probe = resolve(a)
     check_read_options(name, sid, a)
-    caps = BACKENDS[name]["read_flags"]
-    total = total_of(probe)
-    position = a.ordinal if a.ordinal is not None and "ordinal" not in caps else a.offset
-    if position is not None and total is not None and position >= total:
-        raise read_range_error(name, sid, a, total, f"Message offset {position} is out of range")
-    sampled = a.offset is None and a.limit is None and a.ordinal is None
-    head, tail = (a.head, a.tail) if sampled else (None, None)
-    if sampled and head is None and tail is None:
-        head, tail = 4, 8
-    head, tail = head or 0, tail or 0
-    tail_failed = None
-    if sampled and "head" not in caps:
-        # Emulate head/tail with two paged reads (Codex has no --head/--tail).
-        total = total_of(probe) or 0
-        r1 = run_backend(name, read_argv(name, sid, a, offset=0, limit=head)) if head else {"ok": True, "data": {**probe, "messages": []}, "partial": probe.get("partial")}
-        if not r1["ok"]:
-            raise backend_error(name, r1, a, sid)
-        total = total_of(r1["data"]) or total
-        msgs = list(r1["data"].get("messages") or [])
-        start = max(head, total - (tail or 0))
-        if tail and start < total:
-            r2 = run_backend(name, read_argv(name, sid, a, offset=start, limit=tail))
-            if r2["ok"]:
-                msgs += r2["data"].get("messages") or []
-                r1["partial"] = r1.get("partial") or r2.get("partial")
-                r1["data"]["warnings"] = list(r1["data"].get("warnings") or []) + list(r2["data"].get("warnings") or [])
-                r1["data"]["errors"] = list(r1["data"].get("errors") or []) + list(r2["data"].get("errors") or [])
-            else:
-                tail_failed = {"code": "TAIL_READ_FAILED", "message": backend_error(name, r2, a, sid).message}
-        data = dict(r1["data"])
-        data["messages"] = msgs
-        data["omitted_messages"] = max(0, total - len(msgs))
-        data["next_offset"] = head if total > head + tail or tail_failed else None
-        r = {"ok": True, "data": data, "partial": r1.get("partial")}
+    c = load_conversation(name, sid, a)
+    items = c["messages"]
+    total = len(items)
+    total_chars = sum(len(m["text"]) for m in items)
+    short_session = c["source_complete"] and total <= 12 and total_chars <= 12000
+    section = getattr(a, "section", None)
+    sampled = a.offset is None and a.limit is None and a.ordinal is None and section is None
+    default = sampled and a.head is None and a.tail is None
+    maximum = a.max_chars
+    if default and short_session:
+        mode, positions = "full", list(range(total))
+        if maximum == 4000 and not any(v.split("=", 1)[0] == "--max-chars" for v in getattr(a, "_argv", [])):
+            maximum = 12000
+    elif sampled:
+        head, tail = (4, 8) if default else (a.head or 0, a.tail or 0)
+        mode = "sample"
+        positions = sorted(set(range(min(head, total))) | set(range(max(0, total-tail), total)))
+    elif section is not None:
+        mode = "section"
+        selected = section_selection(section, c, a)
+        positions = [m["position"] for m in items if m["section"] in selected]
+    elif a.ordinal is not None:
+        mode = "page"
+        positions = [m["position"] for m in items if m["index"] == a.ordinal]
+        if len(positions) != 1:
+            raise read_range_error(name, sid, a, total, "Ordinal absent or ambiguous in selected scope")
     else:
-        argv = read_argv(name, sid, a, offset=a.offset, limit=a.limit or 20, head=head if sampled else None, tail=tail if sampled else None)
-        r = run_backend(name, argv)
-        if not r["ok"]:
-            if r.get("code") == "READ_OUT_OF_RANGE":
-                raise read_range_error(name, sid, a, total, r["error"])
-            raise backend_error(name, r, a, sid)
-    d = r["data"]
-    meta_src = d.get("session") if isinstance(d.get("session"), dict) else d
-    session = norm_session(name, meta_src, a)
-    total = total_of(probe) if total_of(probe) is not None else total_of(d)
+        mode = "page"
+        offset = a.offset or 0
+        if offset >= total and (total or offset):
+            raise read_range_error(name, sid, a, total, f"Message offset {offset} is out of range")
+        positions = list(range(offset, min(total, offset + (a.limit or 20))))
+    messages = []
+    for position in positions:
+        m = dict(items[position])
+        text = m["text"]
+        offset = a.char_offset or 0
+        if offset > len(text):
+            raise read_range_error(name, sid, a, total, f"char-offset exceeds message length ({len(text)})")
+        end = min(len(text), offset + maximum)
+        m.update(text=text[offset:end], char_offset=offset, original_chars=len(text),
+                 truncated=end < len(text), next_char_offset=end if end < len(text) else None)
+        if end < len(text):
+            m["next_command"] = public_command(["read", f"{name}:{sid}", "--ordinal", m["index"],
+                                                "--char-offset", end, "--max-chars", maximum], a)
+        messages.append(m)
+    unread = CONVERSATION.unread_ranges(total, positions)
+    complete = c["source_complete"] and not unread and all(not m["truncated"] and m["char_offset"] == 0 for m in messages)
+    next_offset = None
+    if mode == "sample" and unread:
+        next_offset = unread[0]["start"]
+    elif mode == "page" and a.ordinal is None:
+        end_position = (a.offset or 0) + len(positions)
+        if end_position < total:
+            next_offset = end_position
+    session = norm_session(name, c["meta"], a)
     session["messages"] = total
-    messages = [norm_message(m, name, sid, a) for m in d.get("messages") or []]
-    warnings = diagnostics(d.get("warnings"), a=a)
-    if tail_failed:
-        warnings.append(tail_failed)
-    coverage = d.get("coverage") or {}
-    partial = bool(probe.get("partial") or r.get("partial") or d.get("partial") or tail_failed or coverage.get("complete") is False)
-    next_offset = d.get("next_offset")
-    if sampled and next_offset is None and total is not None and total > len(messages):
-        next_offset = min(head, total) if head < total - tail else None
-    if not sampled and a.ordinal is None and next_offset is None and messages and total is not None and (a.offset or 0) + len(messages) < total:
-        next_offset = (a.offset or 0) + len(messages)
-    if next_offset is not None and not sampled and next_offset <= (a.offset or 0):
-        next_offset = None
-    if a.ordinal is not None:
-        next_offset = None
-    complete = bool(d.get("complete_session_in_this_response", coverage.get("complete_session_in_this_response",
-                    total is not None and len(messages) == total and (a.offset or 0) == 0 and a.ordinal is None
-                    and all(not m.get("truncated") and not m.get("char_offset") for m in messages) and not warnings))) and not partial
-    if sampled and "head" not in caps:
-        complete = bool(total is not None and len(messages) == total and not partial and not warnings
-                        and not d.get("errors") and all(not m.get("truncated") and not m.get("char_offset") for m in messages))
-    out = {
-        "command": "read", "platform": name, "session": session,
-        "mode": "sample" if sampled else "page",
-        "returned": len(d.get("messages") or []),
-        "omitted_messages": d.get("omitted_messages"),
-        "next_offset": next_offset, "has_more": next_offset is not None,
-        "complete": complete, "partial": partial, "status": "partial" if partial else "ok",
-        "messages": messages, "warnings": warnings,
-        "errors": diagnostics(d.get("errors"), "BACKEND_ERROR", a),
-    }
+    out = dict(command="read", platform=name, session=session, mode=mode, returned=len(messages),
+               total_chars=total_chars, short_session=short_session, directory=c["directory"],
+               omitted_messages=total-len(messages), next_offset=next_offset,
+               has_more=next_offset is not None or any(m["truncated"] for m in messages),
+               complete=complete, partial=not c["source_complete"],
+               status="ok" if c["source_complete"] else "partial", messages=messages,
+               warnings=c["warnings"], errors=c["errors"],
+               coverage=dict(source_complete=c["source_complete"], directory_complete=c["source_complete"],
+                             read_positions=positions, unread_ranges=unread,
+                             truncated_messages=[dict(index=m["index"], position=m["position"],
+                                                      char_offset=m["char_offset"], next_char_offset=m["next_char_offset"],
+                                                      original_chars=m["original_chars"])
+                                                 for m in messages if m["truncated"] or m["char_offset"]]))
     if next_offset is not None:
-        tokens = ["read", f"{name}:{sid}", "--offset", next_offset, "--limit", a.limit or 20, "--max-chars", a.max_chars]
-        if a.commentary:
-            tokens.append("--commentary")
-        out["next_command"] = public_command(tokens, a)
+        out["next_command"] = public_command(["read", f"{name}:{sid}", "--offset", next_offset,
+                                              "--limit", a.limit or 20, "--max-chars", maximum], a)
+    if not c["source_complete"] and not out["warnings"] and not out["errors"]:
+        out["warnings"].append(dict(code="SOURCE_INCOMPLETE", message="Source could not be read completely; directory and counts cover available messages only"))
     if a.raw:
-        out["raw"] = d
+        out["raw"] = c["data"]
+    return out
+
+
+def cmd_export(a):
+    name, sid, _ = resolve(a)
+    c = load_conversation(name, sid, a)
+    if not c["source_complete"]:
+        raise CliError("EXPORT_INCOMPLETE", "Source is incomplete; export was not written",
+                       details={"warnings": c["warnings"], "errors": c["errors"]},
+                       next_command=public_command(["read", f"{name}:{sid}"], a))
+    selected = section_selection(a.section, c, a) if a.section is not None else [s["section"] for s in c["directory"]]
+    messages = [m for m in c["messages"] if m["section"] in selected]
+    markdown = CONVERSATION.markdown(messages)
+    out = dict(command="export", platform=name, session_id=sid, sections=selected,
+               returned=len(messages), body_chars=sum(len(m["text"]) for m in messages))
+    if a.output:
+        path = Path(a.output).expanduser().resolve()
+        try:
+            # Exclusive creation keeps existing histories and exports untouched.
+            with path.open("x", encoding="utf-8", newline="\n") as stream:
+                stream.write(markdown)
+        except OSError as err:
+            raise CliError("EXPORT_WRITE_FAILED", f"Cannot write export: {err}",
+                           details={"output": str(path)}, hint="Choose a new writable output file") from err
+        out["output_path"] = str(path)
+    else:
+        out["markdown"] = markdown
     return out
 
 
@@ -1278,6 +1364,8 @@ def short(text: str, n: int) -> str:
 def render_text(out: dict) -> str:
     lines = []
     cmd = out["command"]
+    if cmd == "export":
+        return out.get("markdown") or f"Exported {out['returned']} messages to {out['output_path']}"
     if cmd == "skill":
         lines.append(f"skill: {out['skill_name']}  ({out['action']}, source: {out['source']})")
         for r in out["platforms"]:
@@ -1316,7 +1404,9 @@ def render_text(out: dict) -> str:
             lines.append(f"{when}  [{r['platform']}] {r['title'] or '(untitled)'}{hit}")
             lines.append(f"    id: {r['session_id']}")
             for s in r.get("snippets", []):
-                lines.append(f"    #{s['index']} {s['role']}: {short(s['text'], 120)}")
+                lines.append(f"    第{s.get('section', '?')}节 #{s['index']} {s['role']}: {short(s['text'], 120)}")
+                if s.get("read_section"):
+                    lines.append(f"      {s['read_section']}")
         lines.append("")
         lines.append("platforms: " + "  ".join(
             f"{p['platform']}={'ERR' if not p['ok'] else p.get('matched_sessions', p.get('total', 'ok'))}"
@@ -1334,6 +1424,11 @@ def render_text(out: dict) -> str:
     lines.append(f"workspace: {s['workspace']}  last: {s['last_activity']}  messages: {s['messages']}")
     if out.get("omitted_messages"):
         lines.append(f"(sample: {out['omitted_messages']} messages omitted; page with --offset/--limit)")
+    lines.append(f"mode: {out['mode']}  complete: {out['complete']}  unread messages: {out['omitted_messages']}")
+    lines.append("目录:")
+    for row in out.get("directory", []):
+        lines.append(f"  第 {row['section']} 节 | {row['preview']} | {row['time'] or '未知时间'} | 助手 {row['assistant_chars']} 字")
+        lines.append(f"    {row['read_command']}")
     for m in out["messages"]:
         lines.append("")
         lines.append(f"--- #{m['index']} {m['role']}  {m['time'] or ''}")
@@ -1549,7 +1644,7 @@ def iso_bound(value):
 
 def build_parser() -> argparse.ArgumentParser:
     p = Parser(prog="agent-sessions",
-                                description="Read-only history across DSH, Codex, Claude Code, TRAE and AgY.")
+                                description="Read-only history across DSH, Codex, Claude Code and AgY.")
     def fmt_flags(parser, default):
         g = parser.add_mutually_exclusive_group()
         g.add_argument("--json", action="store_true", default=default,
@@ -1563,7 +1658,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     def common(sp, filters=True):
         fmt_flags(sp, argparse.SUPPRESS)
-        sp.add_argument("--platform", "-p", default=argparse.SUPPRESS, help="comma list: dsh,codex,claude-code,trae,agy (default all)")
+        sp.add_argument("--platform", "-p", default=argparse.SUPPRESS, help="comma list: dsh,codex,claude-code,agy (default all)")
         if filters:
             sp.add_argument("--title")
             sp.add_argument("--workspace", help="workspace / cwd path filter")
@@ -1602,7 +1697,15 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--char-offset", type=argument_type("--char-offset", nonneg_int))
     r.add_argument("--max-chars", type=argument_type("--max-chars", pos_int), default=4000)
     r.add_argument("--commentary", action="store_true", help="include assistant progress messages")
+    r.add_argument("--section", help="section numbers: 3, 3,7 or 3-5")
     r.add_argument("--raw", action="store_true", help="also return the backend's original JSON")
+
+    e = sub.add_parser("export", help="export user/assistant text as Markdown")
+    common(e, filters=False)
+    e.add_argument("session", nargs="?", help="full ID, unique prefix, or platform:ID")
+    e.add_argument("--session", dest="session_named")
+    e.add_argument("--section", help="section numbers: 3, 3,7 or 3-5")
+    e.add_argument("--output", "-o", help="create a new UTF-8 Markdown file instead of stdout")
 
     sk = sub.add_parser("skill", help="install, check or remove the agent-sessions skill across clients")
     common(sk, filters=False)
@@ -1618,7 +1721,7 @@ def build_parser() -> argparse.ArgumentParser:
     sk_ins = sk_sub.add_parser("install", help=f"install skill into detected clients and {install_cli}")
     skill_common(sk_ins)
     sk_ins.add_argument("--all", dest="all_platforms", action="store_true",
-                        help="install into all 5 clients even when client home directory does not exist yet")
+                        help="install into all 4 clients even when client home directory does not exist yet")
     sk_ins.add_argument("--copy", action="store_true", help="copy files instead of creating symlinks")
     replace_help = ("replace conflicting launchers, symlinks or managed copies"
                     if WINDOWS else "replace existing conflicting symlinks or managed copies")
@@ -1632,7 +1735,7 @@ def build_parser() -> argparse.ArgumentParser:
     cli_kind = "launcher" if WINDOWS else "symlink"
     sk_rm = sk_sub.add_parser("uninstall", help=f"remove installed skill symlinks/copies and CLI {cli_kind}")
     skill_common(sk_rm)
-    sk_rm.add_argument("--all", dest="all_platforms", action="store_true", help="check all 5 clients")
+    sk_rm.add_argument("--all", dest="all_platforms", action="store_true", help="check all 4 clients")
     no_bin_help = "keep the CLI launcher" if WINDOWS else "keep ~/.local/bin/agent-sessions"
     sk_rm.add_argument("--no-bin", action="store_true", help=no_bin_help)
     return p
@@ -1641,7 +1744,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     as_text = "--json" not in argv and ("--text" in argv or sys.stdout.isatty())
-    sub = next((token for token in argv if token in ("read", "search", "list", "doctor", "skill")), None)
+    sub = next((token for token in argv if token in ("read", "search", "list", "doctor", "skill", "export")), None)
     a = argparse.Namespace(command=sub, json=not as_text, _argv=argv)
     try:
         p = build_parser()
@@ -1654,8 +1757,8 @@ def main(argv=None) -> int:
         a.json = not as_text
         if "--json" in argv and "--text" in argv:
             p.error("argument --text: not allowed with argument --json")
-        if a.command in ("read", "search"):
-            key = "session" if a.command == "read" else "query"
+        if a.command in ("read", "search", "export"):
+            key = "query" if a.command == "search" else "session"
             named = getattr(a, key + "_named")
             value = getattr(a, key)
             if value is None and named is None:
@@ -1665,9 +1768,12 @@ def main(argv=None) -> int:
                 raise CliError("CLI_INPUT_ERROR", f"Conflicting positional and --{key} values", details={"argument": "--" + key}, exit_code=2)
             setattr(a, key, named if named is not None else value)
         parse_platforms(getattr(a, "platform", None))
-        out = {"doctor": cmd_doctor, "list": cmd_list, "search": cmd_search, "read": cmd_read, "skill": cmd_skill}[a.command](a)
+        out = {"doctor": cmd_doctor, "list": cmd_list, "search": cmd_search, "read": cmd_read, "skill": cmd_skill, "export": cmd_export}[a.command](a)
         out = envelope(out)
-        emit(out, as_text)
+        if a.command == "export" and "markdown" in out and "--json" not in argv:
+            print(out["markdown"], end="")
+        else:
+            emit(out, as_text)
     except Exception as err:
         if not isinstance(err, CliError):
             err = CliError("CLI_INTERNAL_ERROR", str(err), details={"type": type(err).__name__})

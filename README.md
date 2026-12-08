@@ -1,22 +1,22 @@
 # agent-sessions
 
-一条命令只读检索本机五个 AI 编程客户端的历史会话：**DSH（DeepSeek Harness）**、**Codex**、**Claude Code**、**TRAE CLI**、**AgY（Antigravity）**。
+一条命令只读检索本机四个 AI 编程客户端的历史会话：**DSH（DeepSeek Harness）**、**Codex**、**Claude Code**、**AgY（Antigravity）**。
 
 ![agent-sessions 全景架构图](assets/overview.png)
 
-同一件事常常分散在好几个客户端里：上周在 Codex 定了方案，昨天在 Claude Code 改了一半，今天又在 Antigravity 里接着问。`agent-sessions` 让你（或你的 Agent）拿一个会话 ID 就能读，拿一个关键词就能五端一起搜。
+同一件事常常分散在好几个客户端里：上周在 Codex 定了方案，昨天在 Claude Code 改了一半，今天又在 Antigravity 里接着问。`agent-sessions` 让你（或你的 Agent）拿一个会话 ID 就能读，拿一个关键词就能四端一起搜。
 
-- **ID 自动识别平台**：`agent-sessions read 2876e311` 会并发去五个平台找，不用先说它是哪家的。
-- **五端并发全量搜索**：结果按最近活跃排序，每条带命中片段和可直接执行的 `read` 命令。
+- **ID 自动识别平台**：`agent-sessions read 2876e311` 会并发去四个平台找，不用先说它是哪家的。
+- **四端并发全量搜索**：结果按最近活跃排序，每条带命中片段和可直接执行的 `read` 命令。
 - **对 Agent 友好的报错**：每个错误都有稳定错误码、退出码和一条参数已填好的下一步命令；拼错子命令时直接给回改好的原命令。
-- **够快**：五个平台并发查询，DSH 压缩日志多进程并行解压。600 多个 DSH 会话加 600 多个 Codex 会话的规模下，`list` 约 1～2 秒，全量 `search` 约 2～4 秒（[复现方法和实测](#性能复现)）。
+- **够快**：四个平台并发查询，DSH 压缩日志多进程并行解压。600 多个 DSH 会话加 600 多个 Codex 会话的规模下，`list` 约 1～2 秒，全量 `search` 约 2～4 秒（[复现方法和实测](#性能复现)）。
 - **纯 Python 标准库**：只读、不联网、不写缓存。
 
 > 也是一个 Skill：整个目录放进 `~/.claude/skills/`（或 Codex、Antigravity 的 skills 目录），Agent 就会在“找之前聊过的”“读一下这个会话”这类请求时自动使用。
 
 ## 三条命令跑通演示
 
-不用安装，也不读你自己的历史。仓库里带了一套虚构会话库（35 个会话，按五个客户端各自的真实存储格式存放）和一份性能对比脚本，需要 Python 3.10+ 和 `zstd` 命令：演示在 Python 3.14+ 上可以不装 zstd，性能对比要运行的两个旧提交读 DSH 一定要用它。
+不用安装，也不读你自己的历史。仓库里带了一套虚构会话库（29 个会话，按四个客户端各自的真实存储格式存放）和一份性能对比脚本，需要 Python 3.10+ 和 `zstd` 命令：演示在 Python 3.14+ 上可以不装 zstd，性能对比要运行的两个旧提交读 DSH 一定要用它。
 
 ```bash
 git clone https://github.com/davidLi17/agent-sessions && cd agent-sessions
@@ -40,7 +40,7 @@ git clone https://github.com/davidLi17/agent-sessions
 agent-sessions doctor
 ```
 
-`skill install` 会自动检测本机已有的客户端目录（DSH、Codex、Claude Code、TRAE CLI、Antigravity），把 Skill 软链过去，同时把命令链到 `~/.local/bin/agent-sessions`。
+`skill install` 会自动检测本机已有的客户端目录（DSH、Codex、Claude Code、Antigravity），把 Skill 软链过去，同时把命令链到 `~/.local/bin/agent-sessions`。
 
 ### Windows（PowerShell）
 
@@ -58,7 +58,7 @@ Windows 安装器会生成 `~/.local/bin/agent-sessions.cmd`。系统禁止创�
 
 ```bash
 agent-sessions skill install                # 自动为本机已有的客户端补齐 Skill
-agent-sessions skill install -p codex,agy   # 只装到指定客户端（加 --all 为全部五个客户端创建目录）
+agent-sessions skill install -p codex,agy   # 只装到指定客户端（加 --all 为全部四个客户端创建目录）
 agent-sessions skill status                 # 查看各客户端与命令入口的安装状态
 agent-sessions skill uninstall              # 移除已安装的 Skill 和命令入口
 ```
@@ -68,22 +68,26 @@ agent-sessions skill uninstall              # 移除已安装的 Skill 和命令
 ## 用法
 
 ```bash
-agent-sessions read <会话ID>                    # 默认读前 4 条和后 8 条
+agent-sessions read <会话ID>                    # 短会话整段；长会话首4条+尾8条+目录
+agent-sessions read agy:2876e311 --section 3,7    # 按用户提问跳读，也支持 3-5
+agent-sessions export agy:2876e311 --section 3-5 -o handoff.md
 agent-sessions read agy:2876e311 --offset 20 --limit 20
-agent-sessions search "CDN" --limit 5           # 五个平台一起搜
+agent-sessions search "CDN" --limit 5           # 四个平台一起搜
 agent-sessions search "hint" -p agy,codex --since 2026-12-01
 agent-sessions search --query=--encode          # 关键词以 - 开头时，用 = 接在 --query 后面
 agent-sessions list --workspace ~/code/my-app   # 某个目录下最近的会话
 agent-sessions doctor                           # 检查各平台数据目录
 ```
 
-终端里输出可读文本，被程序调用（stdout 不是 TTY）时输出 JSON；`--text` / `--json` 可强制指定。
+read / search / list 在终端里输出可读文本，被程序调用时输出 JSON；`--text` / `--json` 可强制指定。export 默认输出干净 Markdown，`-o` 新建 UTF-8 文件。
+
+每次用户提问算一节，助手后续文字回复归入该节；目录给出节号、提问前 60 字、时间、助手回复字数和读取命令。默认读法：归一后的正文消息不超过 12 条、合计不超过 12000 字且来源完整时整段返回；其余返回首 4 条、尾 8 条和完整目录。截断消息给 `next_command` 续读，搜索片段给 `section` 和 `read_section`。结构化输出版本为 `agent-sessions/3`。
 
 报错示例：
 
 ```text
 $ agent-sessions serch CDN --limit 1
-✗ argument command: invalid choice: 'serch' (choose from 'doctor', 'list', 'search', 'read', 'skill')
+✗ argument command: invalid choice: 'serch' (choose from 'doctor', 'list', 'search', 'read', 'export', 'skill')
   Hint: Did you mean `search`? Run `agent-sessions search CDN --limit 1`.
   Next: agent-sessions search CDN --limit 1
 ```
@@ -94,7 +98,7 @@ $ agent-sessions serch CDN --limit 1
 
 ```text
 $ AGENT_SESSIONS_PLAIN_ERRORS=1 agent-sessions serch CDN --limit 1
-✗ argument command: invalid choice: 'serch' (choose from 'doctor', 'list', 'search', 'read', 'skill')
+✗ argument command: invalid choice: 'serch' (choose from 'doctor', 'list', 'search', 'read', 'export', 'skill')
 ```
 
 ## 评测：报错里写明下一步，对 Agent 有多大帮助
@@ -114,7 +118,6 @@ $ AGENT_SESSIONS_PLAIN_ERRORS=1 agent-sessions serch CDN --limit 1
 | DSH（DeepSeek Harness） | `~/.dsh/sessions` |
 | Codex | `~/.codex` |
 | Claude Code | `~/.claude/projects` |
-| TRAE CLI | `~/.trae/cli` |
 | AgY（Antigravity 桌面端与 CLI） | `~/.gemini/antigravity`、`~/.gemini/antigravity-cli` |
 
 日期参数和输出时间默认按 Asia/Shanghai。

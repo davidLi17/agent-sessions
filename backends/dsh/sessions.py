@@ -197,11 +197,16 @@ def public(record):
     return {k: v for k, v in record.items() if not k.startswith("_")}
 
 
-def selected_message(message, max_chars):
+def selected_message(message, max_chars, char_offset=0):
     out = public(message)
     out["original_chars"] = len(out["text"])
-    out["text"] = out["text"][:max_chars]
-    out["truncated"] = out["original_chars"] > max_chars
+    if char_offset > out["original_chars"]:
+        raise ValueError("char-offset exceeds message length")
+    out["text"] = out["text"][char_offset:char_offset + max_chars]
+    end = char_offset + len(out["text"])
+    out["char_offset"] = char_offset
+    out["truncated"] = end < out["original_chars"]
+    out["next_char_offset"] = end if out["truncated"] else None
     return out
 
 
@@ -317,6 +322,7 @@ def parser():
     read.add_argument("--head", type=nonnegative)
     read.add_argument("--tail", type=nonnegative)
     read.add_argument("--max-chars", type=positive, default=4000)
+    read.add_argument("--char-offset", type=nonnegative, default=0)
     return p
 
 
@@ -342,11 +348,13 @@ def run(args):
                              set(range(max(0, len(messages) - (args.tail or 0)), len(messages))))
         else:
             indices = list(range(args.offset, min(args.offset + args.limit, len(messages))))
+        if args.char_offset and len(indices) != 1:
+            raise ValueError("--char-offset requires exactly one message (--offset N --limit 1)")
         out = public(r)
         out.update({"mode": "sample" if sampling else "page", "returned": len(indices),
                     "omitted_messages": len(messages) - len(indices),
                     "next_offset": None if sampling or args.offset + len(indices) >= len(messages) else args.offset + len(indices),
-                    "messages": [selected_message(messages[i], args.max_chars) for i in indices]})
+                    "messages": [selected_message(messages[i], args.max_chars, args.char_offset) for i in indices]})
         return out, 0
     sessions, errors = scan(paths, args)
     records = filter_sessions(sessions, args)

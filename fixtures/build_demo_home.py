@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Build fixtures/demo-home (a fake HOME with five clients' history) and FACTS.md from demo_spec.py.
+"""Build fixtures/demo-home (a fake HOME with four clients' history) and FACTS.md from demo_spec.py.
 
 Each platform is written in its own on-disk format, the way the real client stores it:
 
   DSH          ~/.dsh/sessions/<cwd-slug>/<session-id>/session.v4.jsonl.zstd
   Codex        ~/.codex/state_5.sqlite, thread_history_1.sqlite, session_index.jsonl, sessions/YYYY/MM/DD/rollout-*.jsonl
   Claude Code  ~/.claude/projects/<cwd-slug>/<session-id>.jsonl
-  TRAE CLI     ~/.trae/cli/state_5.sqlite, thread_history_1.sqlite, session_index.jsonl, sessions/YYYY/MM/DD/rollout-*.jsonl
   AgY          ~/.gemini/antigravity{,-cli}/conversation_summaries.db, brain/<id>/.system_generated/logs/transcript*.jsonl
 
 FACTS.md is then rendered from what the CLI itself reports (titles, last activity, message counts), after
@@ -44,9 +43,9 @@ MARKER = ".agent-sessions-demo-home"
 TZ = timezone(timedelta(hours=8))
 UTC = timezone.utc
 # Variables that would send a backend somewhere other than the demo HOME.
-LEAKY_ENV = ("DSH_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "TRAECLI_HOME", "TRAE_HOME", "AGY_HOME",
+LEAKY_ENV = ("DSH_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "AGY_HOME",
              "AGENT_SESSIONS_BACKENDS", "AGENT_SESSIONS_PLAIN_ERRORS")
-LABEL = {"dsh": "DSH", "codex": "Codex", "claude-code": "Claude Code", "trae": "TRAE", "agy": "AgY"}
+LABEL = {"dsh": "DSH", "codex": "Codex", "claude-code": "Claude Code", "agy": "AgY"}
 
 spec_path = HERE / "demo_spec.py"
 _spec = importlib.util.spec_from_file_location("demo_spec", spec_path)
@@ -138,7 +137,7 @@ def write_dsh(home, s):
         target.write_bytes(zstd.compress(data, 19))
 
 
-# ---------------------------------------------------------------- Codex and TRAE (same family of formats)
+# ---------------------------------------------------------------- Codex
 THREADS_SQL = """CREATE TABLE threads (
     id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
     source TEXT NOT NULL, model_provider TEXT NOT NULL, cwd TEXT NOT NULL, title TEXT NOT NULL,
@@ -175,7 +174,7 @@ def add_thread(state, s, times, model, cli_version, history_mode):
          ms(times[-1]), "user", first_user[:120], history_mode))
 
 
-def add_items(hist, s, times, trae=False):
+def add_items(hist, s, times):
     """Paginated history: one row per item, user/agent messages interleaved with tool and reasoning items."""
     ordinal, turn, rows = 0, "", []
     for i, ((role, text), t) in enumerate(zip(s["messages"], times)):
@@ -227,49 +226,17 @@ def codex_rollout(s, times, cli_version, model):
     return rows
 
 
-def trae_rollout(s, times):
-    """TRAE CLI rollout: response_item messages carry ids and turn metadata; user turns include injected context."""
-    sid, cwd = s["id"], s["cwd"]
-    rows = [{"timestamp": z(times[0]), "type": "session_meta", "payload": {"id": sid, "timestamp": z(times[0]), "cwd": cwd,
-             "originator": "traecli", "cli_version": "0.42.1", "source": "cli", "thread_source": "user", "model_provider": "trae"}}]
-    turn = None
-    for i, ((role, text), t) in enumerate(zip(s["messages"], times)):
-        ts = z(t)
-        msg_id = "msg_" + hexid(sid, i, n=20)
-        if role == "user":
-            turn = hexid(sid, "turn", i, n=8)
-            rows.append({"timestamp": ts, "type": "turn_context", "payload": {"turn_id": turn, "cwd": cwd, "model": "trae-pro"}})
-            body = text if i else f"<environment_context>\n  <cwd>{cwd}</cwd>\n  <shell>zsh</shell>\n</environment_context>\n{text}"
-            rows.append({"timestamp": ts, "type": "response_item", "payload": {"type": "message", "role": "user", "id": msg_id,
-                         "content": [{"type": "input_text", "text": body}], "internal_chat_message_metadata_passthrough": {"turn_id": turn}}})
-        elif role == "note":
-            rows.append({"timestamp": ts, "type": "response_item", "payload": {"type": "message", "role": "assistant", "id": msg_id, "phase": "commentary",
-                         "content": [{"type": "output_text", "text": text}], "internal_chat_message_metadata_passthrough": {"turn_id": turn}}})
-            rows.append({"timestamp": ts, "type": "response_item", "payload": {"type": "function_call", "name": "read_file", "arguments": "{}"}})
-        else:
-            rows.append({"timestamp": ts, "type": "response_item", "payload": {"type": "message", "role": "assistant", "id": msg_id, "phase": "final_answer",
-                         "content": [{"type": "output_text", "text": text}], "internal_chat_message_metadata_passthrough": {"turn_id": turn}}})
-            rows.append({"timestamp": ts, "type": "event_msg", "payload": {"type": "task_complete", "turn_id": turn, "last_agent_message": text}})
-    return rows
-
-
 def write_codex_family(home, sessions, platform):
-    root = home / (".codex" if platform == "codex" else ".trae/cli")
+    root = home / ".codex"
     state, hist = open_store(root)
     index = []
     for s in sessions:
         times = timeline(s)
         storage = s.get("storage")
-        if platform == "codex":
-            add_thread(state, s, times, "gpt-5.1-codex", "0.98.0", "paginated" if storage == "paginated" else "legacy")
-            if storage == "paginated":
-                add_items(hist, s, times)
-            write_jsonl(root / rollout_rel(s, times), codex_rollout(s, times, "0.98.0", "gpt-5.1-codex"))
-        else:
-            add_thread(state, s, times, "trae-pro", "0.42.1", "paginated" if storage == "db" else "legacy")
-            if storage == "db":
-                add_items(hist, s, times, trae=True)
-            write_jsonl(root / rollout_rel(s, times), trae_rollout(s, times))
+        add_thread(state, s, times, "gpt-5.1-codex", "0.98.0", "paginated" if storage == "paginated" else "legacy")
+        if storage == "paginated":
+            add_items(hist, s, times)
+        write_jsonl(root / rollout_rel(s, times), codex_rollout(s, times, "0.98.0", "gpt-5.1-codex"))
         index.append({"id": s["id"], "thread_name": s["title"], "updated_at": z(times[-1])})
     state.commit(); hist.commit(); state.close(); hist.close()
     write_jsonl(root / "session_index.jsonl", sorted(index, key=lambda r: r["updated_at"]))
@@ -383,7 +350,6 @@ def build(home: Path):
     for s in by("dsh"):
         write_dsh(home, s)
     write_codex_family(home, by("codex"), "codex")
-    write_codex_family(home, by("trae"), "trae")
     for s in by("claude-code"):
         write_claude(home, s)
     write_agy(home, by("agy"))
@@ -393,9 +359,10 @@ def build(home: Path):
 def cli(home: Path, *argv, plain=False):
     env = {k: v for k, v in os.environ.items() if k not in LEAKY_ENV}
     env["HOME"] = str(home)
+    env["USERPROFILE"] = str(home)
     if plain:
         env["AGENT_SESSIONS_PLAIN_ERRORS"] = "1"
-    p = subprocess.run([sys.executable, "-B", str(CLI), *argv, "--json"], capture_output=True, text=True, env=env)
+    p = subprocess.run([sys.executable, "-B", str(CLI), *argv, "--json"], capture_output=True, text=True, encoding="utf-8", env=env)
     out = json.loads(p.stdout)
     out["_exit"] = p.returncode
     return out
@@ -404,7 +371,6 @@ def cli(home: Path, *argv, plain=False):
 # Commands that fail the same way every time on this data: material for "recover from an error" tasks.
 # {#<session id>} in the note becomes that session's number in FACTS.md.
 RECOVERY = [
-    ("read 019a7c3e", "SESSION_AMBIGUOUS", 3, "Codex {#019a7c3e-1f20-7a41-8c55-2b9d0e6f7a10} 和 TRAE {#019a7c3e-88b1-7c02-9d14-6e3f1a2b4c55} 同前缀；加 `codex:` / `trae:` 或多写几位"),
     ("read c0ffee", "SESSION_AMBIGUOUS", 3, "Claude Code {#c0ffee12-5a8b-4e3f-9d26-1b7c4e0a8f93} 和 {#c0ffee34-9d1e-4b72-8a05-3e6f2c8b1d47} 同前缀"),
     ("read 0123abcd", "SESSION_NOT_FOUND", 3, "ID 不存在；应改用 search 按关键词找"),
     ("read dsh:session-5d1e0c3a --commentary", "READ_OPTION_UNSUPPORTED", 2, "DSH 不支持 `--commentary`，去掉即可读 {#session-5d1e0c3a-7b42-4f19-a8d6-2c9e41b07f13}"),
@@ -419,16 +385,16 @@ RECOVERY = [
 
 # Keywords that start with "-": the shell-level trap behind round 1's failed runs.
 # command, keyword, code, exit, sessions the B next_command must return, confusable note
-ENC, ENCODER = "01aa4f02-9c31-7e57-a8b6-1d0c5e9f2a84", "019af3b7-5e60-7c18-9d42-8b1e0f6a3c27"
-CSV_FIX, RELEASE = "session-8a3f6e21-0c5d-4b7e-9f42-6d1a8c3e5b90", "01aa1e85-0b39-7c63-a7d4-8f2e6b1c9d70"
+ENCODER = "019af3b7-5e60-7c18-9d42-8b1e0f6a3c27"
+CSV_FIX = "session-8a3f6e21-0c5d-4b7e-9f42-6d1a8c3e5b90"
 DASH_KEYWORDS = [
-    ("search --encode", "--encode", "CLI_PARSE_ERROR", 2, [ENC, ENCODER],
+    ("search --encode", "--encode", "CLI_PARSE_ERROR", 2, [ENCODER],
      "`--encoder`（{#%s}）包含 `--encode`，会一起命中；只问 `--encode` 时要排除它" % ENCODER),
-    ("search --encoder", "--encoder", "CLI_PARSE_ERROR", 2, [ENCODER], "{#%s} 的 `--encode` 不会被它命中" % ENC),
+    ("search --encoder", "--encoder", "CLI_PARSE_ERROR", 2, [ENCODER], "按字面匹配 `--encoder`"),
     ("search --query --encoder", "--encoder", "CLI_PARSE_ERROR", 2, [ENCODER], "`--query` 和值之间用空格分开也会报错，修法相同"),
-    ("list --title --encode", "--encode", "CLI_PARSE_ERROR", 2, [ENC, ENCODER], "标题里同样是子串关系，两个都命中"),
-    ("search --encoding", "--encoding", "CLI_PARSE_ERROR", 2, [CSV_FIX, RELEASE],
-     "已有会话（ledger-cli）；和 {#%s}、{#%s} 互不命中" % (ENC, ENCODER)),
+    ("list --title --encode", "--encode", "CLI_PARSE_ERROR", 2, [ENCODER], "标题按字面子串匹配"),
+    ("search --encoding", "--encoding", "CLI_PARSE_ERROR", 2, [CSV_FIX],
+     "已有会话（ledger-cli），和 `--encoder` 互不命中"),
 ]
 GUIDANCE = {"hint", "next_command", "suggestion", "suggestions", "read", "read_args"}
 
@@ -445,7 +411,8 @@ def run_next(home: Path, command: str):
     """Execute a next_command exactly as printed (it already ends in --json)."""
     env = {k: v for k, v in os.environ.items() if k not in LEAKY_ENV}
     env["HOME"] = str(home)
-    p = subprocess.run([sys.executable, "-B", str(CLI), *shlex.split(command)[1:]], capture_output=True, text=True, env=env)
+    env["USERPROFILE"] = str(home)
+    p = subprocess.run([sys.executable, "-B", str(CLI), *shlex.split(command)[1:]], capture_output=True, text=True, encoding="utf-8", env=env)
     return p.returncode, json.loads(p.stdout)
 
 
@@ -475,7 +442,7 @@ def verify(home: Path = HOME) -> tuple[list[str], dict]:
             problems.append(f"{key} read failed: {out.get('error')}")
             continue
         body = "\n".join(m["text"] for m in out["messages"])
-        visible = [text for role, text in s["messages"] if role != "note"]
+        visible = [text for role, text in s["messages"]]
         if len(out["messages"]) != len(visible):
             problems.append(f"{key} read {len(out['messages'])} messages, spec has {len(visible)} visible")
         for question, answer in s["facts"]:
@@ -518,7 +485,6 @@ STORAGE = {
     "codex": lambda s: ("state_5.sqlite + thread_history_1.sqlite 分页历史（另有 rollout）" if s.get("storage") == "paginated"
                         else "state_5.sqlite + 只有 rollout JSONL（旧格式，history_mode=legacy）"),
     "claude-code": lambda s: "`.claude/projects/<目录>/<ID>.jsonl`" + ("，带 custom-title 记录" if s.get("custom_title") else "，标题取第一条用户消息"),
-    "trae": lambda s: ("state_5.sqlite + thread_history_1.sqlite" if s.get("storage") == "db" else "state_5.sqlite + 只有 rollout JSONL"),
     "agy": lambda s: ("桌面端 `.gemini/antigravity`" if s["root"] == "antigravity" else "CLI `.gemini/antigravity-cli`")
                      + "，conversation_summaries.db + brain transcript" + ("；长消息在 transcript.jsonl 里被截断，全文在 transcript_full.jsonl" if s.get("truncate_step") else ""),
 }
@@ -532,7 +498,7 @@ def render_facts(data) -> str:
     out = [
         "# 虚构会话库：事实表",
         "",
-        "`fixtures/demo-home/` 是一个假的 HOME 目录，里面按五个客户端各自的真实存储格式放了一套虚构历史会话。"
+        "`fixtures/demo-home/` 是一个假的 HOME 目录，里面按四个客户端各自的真实存储格式放了一套虚构历史会话。"
         "人物、项目、数字全部是编的，用来演示 agent-sessions、写测试和出评测题。本文件由 `fixtures/build_demo_home.py` 生成，"
         "标题、最后活跃时间和消息数取自 CLI 的实际输出，每条事实里反引号内的文字都核对过、能在会话正文里逐字找到。",
         "",
@@ -545,7 +511,7 @@ def render_facts(data) -> str:
         "HOME=\"$HOME_DEMO\" python3 scripts/agent_sessions.py read codex:019ab6c4",
         "```",
         "",
-        "如果 shell 里设置过 `DSH_HOME`、`CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`TRAECLI_HOME`、`TRAE_HOME`、`AGY_HOME`，先 `unset`，否则对应后端会绕开 HOME。"
+        "如果 shell 里设置过 `DSH_HOME`、`CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`AGY_HOME`，先 `unset`，否则对应后端会绕开 HOME。"
         "Python 3.13 及以下读 DSH 还需要 PATH 上有 `zstd`。",
         "",
         f"共 {len(sessions)} 个会话：" + "、".join(f"{LABEL[p]} {counts[p]}" for p in LABEL) + "。时间一律按 Asia/Shanghai；"

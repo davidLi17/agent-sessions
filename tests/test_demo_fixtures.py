@@ -45,8 +45,8 @@ class DemoHome(unittest.TestCase):
         problems, data = B.verify()
         self.assertEqual(problems, [])
         rows = data["sessions"]
-        self.assertGreaterEqual(len(rows), 30)
-        self.assertEqual({platform for platform, _ in rows}, {"dsh", "codex", "claude-code", "trae", "agy"})
+        self.assertGreaterEqual(len(rows), 29)
+        self.assertEqual({platform for platform, _ in rows}, {"dsh", "codex", "claude-code", "agy"})
         self.assertTrue(all(data["errors"][c]["hits"] for c, *_ in B.DASH_KEYWORDS))
         committed = (B.HOME / "FACTS.md").read_text(encoding="utf-8")
         self.assertEqual(committed, B.render_facts(data), "FACTS.md is stale: run python3 fixtures/build_demo_home.py")
