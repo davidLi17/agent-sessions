@@ -1,5 +1,63 @@
 """Deterministic sections over normalized user/assistant messages. No I/O."""
 import re
+import json
+
+
+_TAG = re.compile(r'''<(/?)([A-Za-z_][\w:.-]*)(?:\s+(?:[^<>"']|"[^"]*"|'[^']*')*)?\s*/?>''')
+_CONTINUATION = 'This session is being continued from a previous conversation'
+_SUPERVISION = re.compile(r'^📋\s*督办\s*[：:]?\s*')
+
+
+def leading_block(text):
+    """Find one leading paired tag block, including nested blocks of the same name."""
+    opening = _TAG.match(text)
+    if opening is None or opening[1]:
+        return None
+    name = opening[2]
+    if opening[0].endswith('/>'):
+        return name, opening[0], '', opening.end()
+    depth = 1
+    for tag in _TAG.finditer(text, opening.end()):
+        if tag[2] != name:
+            continue
+        if tag[1]:
+            depth -= 1
+        elif not tag[0].endswith('/>'):
+            depth += 1
+        if depth == 0:
+            return name, opening[0], text[opening.end():tag.start()], tag.end()
+    return None
+
+
+def user_preview(text):
+    """Strip leading injected blocks for the directory only; retain the original body."""
+    remaining = text.lstrip()
+    command, supervision, continuation = None, False, False
+    while (block := leading_block(remaining)) is not None:
+        name, opening, body, end = block
+        if name == 'command-name':
+            match = re.match(r'/[^\s<>]+', body.strip())
+            if match:
+                command = match[0]
+        if name == 'persona-context':
+            supervision |= bool(re.search(r'''\bkind\s*=\s*["']supervision["']''', opening))
+            try:
+                metadata = json.loads(body)
+                supervision |= isinstance(metadata, dict) and metadata.get('kind') == 'supervision'
+            except ValueError:
+                pass
+        continuation |= body.lstrip().startswith(_CONTINUATION)
+        remaining = remaining[end:].lstrip()
+    if supervision or _SUPERVISION.match(remaining):
+        sentence = _SUPERVISION.sub('', remaining)
+        sentence = re.split(r'(?<=[。！？])|(?<=[.!?])\s+|[\r\n]', sentence, maxsplit=1)[0]
+        return ('[督办消息]' + (' ' + ' '.join(sentence.split()) if sentence.strip() else ''))[:60]
+    if remaining.startswith(_CONTINUATION) or not remaining and continuation:
+        return '[压缩续接]'
+    slash = re.match(r'/[^\s<>]+', remaining)
+    if slash or not remaining and command:
+        return f'[命令 {slash[0] if slash else command}]'[:60]
+    return ' '.join(remaining.split())[:60] if remaining else '[系统注入]'
 
 
 def make_sections(messages):
@@ -11,7 +69,7 @@ def make_sections(messages):
             number += 1
             current = None
         if current is None:
-            current = dict(section=number, preview=(' '.join(message['text'].split())[:60]
+            current = dict(section=number, preview=(user_preview(message['text'])
                            if message['role'] == 'user' else '(首次提问前的助手回复)'),
                            time=message.get('time'), assistant_chars=0,
                            start_position=position, end_position=position, message_count=0)
