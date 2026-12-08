@@ -169,6 +169,8 @@ def json_mode(a) -> bool:
 def public_command(tokens, a=None) -> str:
     parts = [str(t) for t in tokens if t is not None]
     parts = [t for t in parts if t not in ("--json", "--text")]
+    if parts and parts[0] in ("read", "export") and getattr(a, "keep_injected", False) and "--keep-injected" not in parts:
+        parts.append("--keep-injected")
     if json_mode(a):
         parts.append("--json")
     return "agent-sessions " + " ".join(shlex.quote(t) for t in parts)
@@ -180,7 +182,7 @@ def retry_command(a, omit=(), updates=None) -> str:
         tokens = [token for token in tokens if not token.startswith(flag + "=")]
         while flag in tokens:
             i = tokens.index(flag)
-            del tokens[i:i + (1 if flag in ("--commentary", "--raw", "--recent-only", "--all", "--copy", "--force", "--no-bin") else 2)]
+            del tokens[i:i + (1 if flag in ("--commentary", "--raw", "--keep-injected", "--recent-only", "--all", "--copy", "--force", "--no-bin") else 2)]
     for flag, value in (updates or {}).items():
         tokens += [flag, str(value)]
     return public_command(tokens, a)
@@ -686,7 +688,7 @@ def cmd_search(a):
         if not row["snippets"]:
             return
         try:
-            c = load_conversation(row["platform"], row["session_id"], a)
+            c = load_conversation(row["platform"], row["session_id"], a, clean_injected=False)
             by_index = {m["index"]: m["section"] for m in c["messages"]}
             for snippet in row["snippets"]:
                 snippet["section"] = by_index.get(snippet["index"])
@@ -829,7 +831,7 @@ def read_range_error(name, sid, a, total, message):
                     details={"total_messages": total}, exit_code=2)
 
 
-def load_conversation(name, sid, a):
+def load_conversation(name, sid, a, *, clean_injected=True):
     """Scan internally once for a complete directory; only selected bodies reach the caller."""
     argv = ["read", "--session", sid, "--offset", "0", "--limit", "2147483647",
             "--max-chars", "2147483647"]
@@ -855,7 +857,12 @@ def load_conversation(name, sid, a):
                            or coverage.get("total_is_exact") is False
                            or any(m.get("truncated") or m.get("char_offset") for m in messages)
                            or (total_of(d) is not None and total_of(d) != len(messages)))
-    directory = CONVERSATION.make_sections(messages)
+    previews = None
+    if clean_injected and not getattr(a, "keep_injected", False):
+        previews = [CONVERSATION.user_preview(m["text"]) for m in messages]
+        for message in messages:
+            message["text"] = CONVERSATION.clean_body(message["text"])
+    directory = CONVERSATION.make_sections(messages, previews=previews)
     for section in directory:
         section["read_command"] = public_command(["read", f"{name}:{sid}", "--section", section["section"]], a)
     return dict(data=d, meta=meta, messages=messages, directory=directory, warnings=warnings,
@@ -1698,6 +1705,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--max-chars", type=argument_type("--max-chars", pos_int), default=4000)
     r.add_argument("--commentary", action="store_true", help="include assistant progress messages")
     r.add_argument("--section", help="section numbers: 3, 3,7 or 3-5")
+    r.add_argument("--keep-injected", action="store_true", help="retain original system injection blocks in message bodies")
     r.add_argument("--raw", action="store_true", help="also return the backend's original JSON")
 
     e = sub.add_parser("export", help="export user/assistant text as Markdown")
@@ -1705,6 +1713,7 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("session", nargs="?", help="full ID, unique prefix, or platform:ID")
     e.add_argument("--session", dest="session_named")
     e.add_argument("--section", help="section numbers: 3, 3,7 or 3-5")
+    e.add_argument("--keep-injected", action="store_true", help="retain original system injection blocks in Markdown")
     e.add_argument("--output", "-o", help="create a new UTF-8 Markdown file instead of stdout")
 
     sk = sub.add_parser("skill", help="install, check or remove the agent-sessions skill across clients")

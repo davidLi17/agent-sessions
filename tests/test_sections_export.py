@@ -111,14 +111,14 @@ class SectionsExport(unittest.TestCase):
         self.assertEqual(stderr.getvalue(), '')
         return code, json.loads(stdout.getvalue()) if structured else stdout.getvalue()
 
-    def test_claude_previews_skip_injections_without_changing_sections_or_bodies(self):
+    def test_claude_previews_and_keep_injected_preserve_original_sections_and_bodies(self):
         cases = [
             ('<persona-context revision="fictional"><note>内部快照</note></persona-context>\n'
              '<system-reminder>内部提示</system-reminder>\n请把重试次数设为三次。',
              '请把重试次数设为三次。'),
-            ('<other-context><other-context>嵌套注入</other-context>内部资料</other-context>\n'
+            ('<persona-context><persona-context>嵌套注入</persona-context>内部资料</persona-context>\n'
              '用户自己写的需求' + '原话' * 40, ('用户自己写的需求' + '原话' * 40)[:60]),
-            ('<custom-context value="a>b">内部资料</custom-context>请保留这个问题。', '请保留这个问题。'),
+            ('<persona-context value="a>b">内部资料</persona-context>请保留这个问题。', '请保留这个问题。'),
             ('<local-command-caveat>本地命令提示</local-command-caveat>'
              '<command-name>/compact</command-name><command-message>compact</command-message>'
              '<command-args></command-args>', '[命令 /compact]'),
@@ -126,7 +126,7 @@ class SectionsExport(unittest.TestCase):
             ('<local-command-stdout>Compacted fictional output</local-command-stdout>', '[系统注入]'),
             ('<system-reminder>只有内部提示</system-reminder>', '[系统注入]'),
             ('This session is being continued from a previous conversation. Fictional summary.', '[压缩续接]'),
-            ('<session-summary>This session is being continued from a previous conversation.</session-summary>', '[压缩续接]'),
+            ('<system-reminder>This session is being continued from a previous conversation.</system-reminder>', '[压缩续接]'),
             ('<persona-context kind="supervision">内部状态</persona-context>\n'
              '请核对虚构任务的结果。然后补充说明。', '[督办消息] 请核对虚构任务的结果。'),
             ('<persona-context kind="message-source">{"kind":"supervision"}</persona-context>\n'
@@ -137,14 +137,14 @@ class SectionsExport(unittest.TestCase):
         sid = '55555555-5555-4555-8555-555555555555'
         messages = [item for text, _ in cases for item in [('user', text), ('assistant', '虚构回复')]]
         write_session(self.home, 'claude-code', sid, messages)
-        code, out = self.invoke(['read', f'claude-code:{sid}', '--offset', '0', '--limit', '1000'])
+        code, out = self.invoke(['read', f'claude-code:{sid}', '--offset', '0', '--limit', '1000', '--keep-injected'])
         self.assertEqual(code, 0)
         self.assertEqual([s['preview'] for s in out['directory']], [expected for _, expected in cases])
         self.assertEqual([s['section'] for s in out['directory']], list(range(1, len(cases)+1)))
         self.assertEqual([s['message_count'] for s in out['directory']], [2] * len(cases))
         self.assertEqual([m['text'] for m in out['messages']], [text for _, text in messages])
         self.assertTrue(out['complete'])
-        code, exported = self.invoke(['export', f'claude-code:{sid}'], structured=False)
+        code, exported = self.invoke(['export', f'claude-code:{sid}', '--keep-injected'], structured=False)
         self.assertEqual(code, 0)
         self.assertTrue(all(text in exported for text, _ in cases))
 
@@ -165,6 +165,85 @@ class SectionsExport(unittest.TestCase):
                 _, large = self.invoke(['read', f'{platform}:{LARGE}'])
                 self.assertFalse(large['short_session'])
                 self.assertFalse(large['complete'])
+
+    def test_claude_clean_bodies_forwarded_material_raw_mode_and_character_positions(self):
+        sid = '66666666-6666-4666-8666-666666666666'
+        snapshot = '<persona-context kind="snapshot">FICTIONAL_SNAPSHOT ' + '内部快照' * 4000 + '</persona-context>'
+        forwarded = '<persona-context kind="forward"><article>用户转发原文</article></persona-context>'
+        user = snapshot + '\n' + forwarded + '\n<system-reminder>FICTIONAL_REMINDER</system-reminder>\n用户自己写的需求。'
+        answer = '<system-reminder>助手侧内部提示</system-reminder>\n' + '答复' * 3000
+        command = ('<local-command-caveat>本地提示</local-command-caveat>'
+                   '<command-name>/compact</command-name><command-message>compact</command-message>'
+                   '<command-args></command-args><local-command-stdout>Compacted</local-command-stdout>')
+        supervision = '<persona-context kind="supervision">内部状态</persona-context><persona-supervision level="triage" />'
+        original = [('user', user), ('assistant', answer),
+                    ('user', '<system-reminder>纯内部提示</system-reminder>'), ('assistant', '知道了'),
+                    ('user', command), ('assistant', '继续'),
+                    ('user', supervision), ('assistant', '已处理')]
+        expected = [forwarded + '\n\n用户自己写的需求。', '答复' * 3000,
+                    '[系统注入]', '知道了', '[命令 /compact]', '继续', '[督办消息]', '已处理']
+        write_session(self.home, 'claude-code', sid, original)
+        code, cleaned = self.invoke(['read', f'claude-code:{sid}'])
+        self.assertEqual((code, cleaned['mode'], cleaned['short_session'], cleaned['complete']), (0, 'full', True, True))
+        self.assertEqual([m['text'] for m in cleaned['messages']], expected)
+        self.assertEqual(cleaned['total_chars'], sum(map(len, expected)))
+        self.assertEqual([s['assistant_chars'] for s in cleaned['directory']], [6000, 3, 2, 3])
+        self.assertEqual([s['section'] for s in cleaned['directory']], [1, 2, 3, 4])
+        _, raw_default = self.invoke(['read', f'claude-code:{sid}', '--keep-injected'])
+        self.assertEqual((raw_default['mode'], raw_default['short_session']), ('sample', False))
+        self.assertEqual(raw_default['total_chars'], sum(len(text) for _, text in original))
+        _, raw = self.invoke(['read', f'claude-code:{sid}', '--offset', '0', '--limit', '100',
+                              '--max-chars', '1000000', '--keep-injected'])
+        self.assertEqual([m['text'] for m in raw['messages']], [text for _, text in original])
+        self.assertEqual([s['message_count'] for s in raw['directory']], [s['message_count'] for s in cleaned['directory']])
+        for keep, source in [(False, expected[1]), (True, answer)]:
+            args = ['read', f'claude-code:{sid}', '--ordinal', '1', '--max-chars', '1701']
+            if keep:
+                args.append('--keep-injected')
+            _, page = self.invoke(args)
+            self.assertEqual(page['messages'][0]['original_chars'], len(source))
+            pieces = []
+            while True:
+                message = page['messages'][0]
+                pieces.append(message['text'])
+                if message['next_char_offset'] is None:
+                    break
+                command = shlex.split(message['next_command'])[1:]
+                self.assertEqual('--keep-injected' in command, keep)
+                _, page = self.invoke([a for a in command if a != '--json'])
+            self.assertEqual(''.join(pieces), source)
+        _, clean_markdown = self.invoke(['export', f'claude-code:{sid}'], structured=False)
+        _, raw_markdown = self.invoke(['export', f'claude-code:{sid}', '--keep-injected'], structured=False)
+        self.assertNotIn('FICTIONAL_SNAPSHOT', clean_markdown)
+        self.assertNotIn('FICTIONAL_REMINDER', clean_markdown)
+        self.assertIn(forwarded, clean_markdown)
+        self.assertIn(forwarded, raw_markdown)
+        self.assertTrue(all(text in raw_markdown for _, text in original))
+        _, search = self.invoke(['search', 'FICTIONAL_SNAPSHOT', '-p', 'claude-code'])
+        self.assertIn('FICTIONAL_SNAPSHOT', search['results'][0]['snippets'][0]['text'])
+        self.assertEqual(search['results'][0]['snippets'][0]['section'], 1)
+
+    def test_cleaning_preserves_user_code_xml_html_and_forward_blocks_for_all_sources(self):
+        sid = '77777777-7777-4777-8777-777777777777'
+        material = ('用户自己写的材料：\n'
+                    '<article><system-reminder>XML原文</system-reminder></article>\n'
+                    '```xml\n<persona-context kind="snapshot">代码样例</persona-context>\n```\n'
+                    '行内 `<system-reminder>代码</system-reminder>` 不变。\n'
+                    '`<persona-context>` 只是行内代码中的标签名。\n'
+                    '    <system-reminder>缩进代码</system-reminder>\n'
+                    '示例 <system-reminder>行内XML</system-reminder> 不变。\n'
+                    '<div class="example"><p>HTML原文</p></div>\n'
+                    '<persona-context kind="forward"><system-reminder>转发材料中的原文</system-reminder></persona-context>')
+        for platform in PLATFORMS:
+            with self.subTest(platform=platform):
+                body = '<persona-context kind="snapshot">真实格式的虚构注入</persona-context>\n' + material
+                write_session(self.home, platform, sid, [('user', body), ('assistant', '<system-reminder>内部状态</system-reminder>')])
+                _, out = self.invoke(['read', f'{platform}:{sid}'])
+                self.assertEqual([m['text'] for m in out['messages']], [material, '[系统注入]'])
+                self.assertEqual(out['directory'][0]['assistant_chars'], len('[系统注入]'))
+                _, exported = self.invoke(['export', f'{platform}:{sid}'], structured=False)
+                self.assertIn(material, exported)
+                self.assertNotIn('真实格式的虚构注入', exported)
 
     def test_sections_single_multiple_ranges_and_prelude(self):
         for platform in PLATFORMS:

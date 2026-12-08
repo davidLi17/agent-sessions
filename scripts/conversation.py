@@ -5,12 +5,17 @@ import json
 
 _TAG = re.compile(r'''<(/?)([A-Za-z_][\w:.-]*)(?:\s+(?:[^<>"']|"[^"]*"|'[^']*')*)?\s*/?>''')
 _CONTINUATION = 'This session is being continued from a previous conversation'
+_INJECTED_TAGS = frozenset({
+    'persona-context', 'system-reminder', 'local-command-caveat',
+    'local-command-stdout', 'local-command-stderr', 'command-name',
+    'command-message', 'command-args', 'persona-supervision',
+})
 _SUPERVISION = re.compile(r'^📋\s*督办\s*[：:]?\s*')
 
 
-def leading_block(text):
+def leading_block(text, start=0):
     """Find one leading paired tag block, including nested blocks of the same name."""
-    opening = _TAG.match(text)
+    opening = _TAG.match(text, start)
     if opening is None or opening[1]:
         return None
     name = opening[2]
@@ -29,38 +34,110 @@ def leading_block(text):
     return None
 
 
-def user_preview(text):
-    """Strip leading injected blocks for the directory only; retain the original body."""
+def attribute(opening, name):
+    match = re.search(r"\s" + re.escape(name) + r"\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s/>]+))", opening)
+    return next((value for value in match.groups() if value is not None), '') if match else ''
+
+
+def forwarded_blocks(text):
+    """Retain forwarded material even when it is nested in a system wrapper."""
+    blocks, position = [], 0
+    while (tag := _TAG.search(text, position)) is not None:
+        position = tag.end()
+        if tag[1] or tag[2] != 'persona-context' or attribute(tag[0], 'kind') != 'forward':
+            continue
+        block = leading_block(text, tag.start())
+        if block is not None:
+            blocks.append(text[tag.start():block[3]])
+            position = block[3]
+    return blocks
+
+
+def strip_injected(text):
+    """Remove known system blocks at line starts; protect code and user markup."""
+    parts, position, line_start = [], 0, 0
+    hints = dict(command=None, supervision=False, continuation=False, removed=False)
+    if not any('<' + name in text for name in _INJECTED_TAGS):
+        return text, hints
+    while position < len(text):
+        end = position + 1
+        at_head = False
+        if text[position] in ('<', '`', '~'):
+            prefix = text[line_start:position]
+            at_head = not prefix.strip() and len(prefix.expandtabs(4)) <= 3
+        if text[position] in ('`', '~'):
+            run = re.match(r'`+|~+', text[position:])[0]
+            if at_head and len(run) >= 3:
+                opening_end = text.find('\n', position)
+                closing = (re.compile(r'(?m)^[ \t]{0,3}' + re.escape(run[0]) + '{' + str(len(run)) + r',}[ \t]*(?:\r?\n|$)')
+                           .search(text, opening_end + 1)) if opening_end >= 0 else None
+                end = closing.end() if closing else len(text)
+            elif run[0] == '`':
+                closing = re.compile(r'(?<!`)`{' + str(len(run)) + r'}(?!`)').search(text, position + len(run))
+                end = closing.end() if closing else position + len(run)
+        elif text[position] == '<':
+            block = leading_block(text, position)
+            if block is not None:
+                name, opening, body, end = block
+                injected = at_head and name in _INJECTED_TAGS and not (name == 'persona-context' and attribute(opening, 'kind') == 'forward')
+                if injected:
+                    hints['removed'] = True
+                    if name == 'command-name':
+                        match = re.match(r'/[^\s<>]+', body.strip())
+                        if match:
+                            hints['command'] = match[0]
+                    if name == 'persona-context':
+                        hints['supervision'] |= attribute(opening, 'kind') == 'supervision'
+                        try:
+                            metadata = json.loads(body)
+                            hints['supervision'] |= isinstance(metadata, dict) and metadata.get('kind') == 'supervision'
+                        except ValueError:
+                            pass
+                    hints['continuation'] |= body.lstrip().startswith(_CONTINUATION)
+                    forwarded = forwarded_blocks(body)
+                    if forwarded:
+                        parts.append('\n'.join(forwarded) + '\n')
+                    # An adjacent system block is still at the logical start of the line.
+                    position = line_start = end
+                    continue
+        parts.append(text[position:end])
+        last_newline = text.rfind('\n', position, end)
+        if last_newline >= 0:
+            line_start = last_newline + 1
+        position = end
+    cleaned = ''.join(parts).strip('\r\n') if hints['removed'] else text
+    return cleaned, hints
+
+
+def preview_text(text, hints):
     remaining = text.lstrip()
-    command, supervision, continuation = None, False, False
-    while (block := leading_block(remaining)) is not None:
-        name, opening, body, end = block
-        if name == 'command-name':
-            match = re.match(r'/[^\s<>]+', body.strip())
-            if match:
-                command = match[0]
-        if name == 'persona-context':
-            supervision |= bool(re.search(r'''\bkind\s*=\s*["']supervision["']''', opening))
-            try:
-                metadata = json.loads(body)
-                supervision |= isinstance(metadata, dict) and metadata.get('kind') == 'supervision'
-            except ValueError:
-                pass
-        continuation |= body.lstrip().startswith(_CONTINUATION)
-        remaining = remaining[end:].lstrip()
-    if supervision or _SUPERVISION.match(remaining):
+    if hints['supervision'] or _SUPERVISION.match(remaining):
         sentence = _SUPERVISION.sub('', remaining)
         sentence = re.split(r'(?<=[。！？])|(?<=[.!?])\s+|[\r\n]', sentence, maxsplit=1)[0]
         return ('[督办消息]' + (' ' + ' '.join(sentence.split()) if sentence.strip() else ''))[:60]
-    if remaining.startswith(_CONTINUATION) or not remaining and continuation:
+    if remaining.startswith(_CONTINUATION) or not remaining and hints['continuation']:
         return '[压缩续接]'
     slash = re.match(r'/[^\s<>]+', remaining)
-    if slash or not remaining and command:
-        return f'[命令 {slash[0] if slash else command}]'[:60]
+    if slash or not remaining and hints['command']:
+        return f"[命令 {slash[0] if slash else hints['command']}]"[:60]
+    block = leading_block(remaining)
+    if block and block[0] == 'persona-context' and attribute(block[1], 'kind') == 'forward':
+        return ('[转发原文] ' + ' '.join(block[2].split()))[:60]
     return ' '.join(remaining.split())[:60] if remaining else '[系统注入]'
 
 
-def make_sections(messages):
+def clean_body(text):
+    cleaned, hints = strip_injected(text)
+    return preview_text('', hints) if hints['removed'] and not cleaned.strip() else cleaned
+
+
+def user_preview(text):
+    """Use the same injection recognition as read/export, preserving forwarded material."""
+    cleaned, hints = strip_injected(text)
+    return preview_text(cleaned, hints)
+
+
+def make_sections(messages, previews=None):
     directory = []
     number = 0
     current = None
@@ -69,7 +146,7 @@ def make_sections(messages):
             number += 1
             current = None
         if current is None:
-            current = dict(section=number, preview=(user_preview(message['text'])
+            current = dict(section=number, preview=((previews[position] if previews is not None else user_preview(message['text']))
                            if message['role'] == 'user' else '(首次提问前的助手回复)'),
                            time=message.get('time'), assistant_chars=0,
                            start_position=position, end_position=position, message_count=0)
