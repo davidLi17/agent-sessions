@@ -1,6 +1,6 @@
 """Fictional sessions for fixtures/demo-home. Everything here is made up: people, projects, numbers.
 
-One developer ("demo") with ten hobby projects under /Users/demo/work, using five agent clients.
+One developer ("demo") with ten hobby projects under /Users/demo/work, using four agent clients.
 Each session lists messages as (role, text); role "note" is assistant progress (stored as commentary
 where the platform has it, otherwise as a tool call that `read` does not show).
 
@@ -378,68 +378,6 @@ SESSIONS = [
         ("冲突样式和提交模板路径？", "`zdiff3`；`~/.config/git/commit-template.txt`"),
     ]),
 
-    # ------------------------------------------------------------------ TRAE (5, one more at the end)
-    S("trae", "019a7c3e-88b1-7c02-9d14-6e3f1a2b4c55", "harbor-shop", "CI 流水线提速", "2026-11-03T15:00:00+08:00", [
-        ("user", "harbor-shop 的 CI 要 9 分钟，大部分时间在 pnpm install 和 next build。"),
-        ("note", "读取 .github/workflows/ci.yml"),
-        ("assistant", "三处改动：1）actions/setup-node 开 cache: 'pnpm'，缓存 pnpm store；2）缓存 .next/cache，key 用 pnpm-lock.yaml 哈希加源码哈希；3）lint 和 typecheck 并行。"),
-        ("user", "Turborepo 远程缓存要不要上？"),
-        ("assistant", "单仓库单应用收益不大，还要额外管理 token，先不上。"),
-        ("user", "好，跑一下。"),
-        ("assistant", "第二次运行 3 分 50 秒，从 9 分钟降到约 4 分钟。pnpm install 从 2 分 10 秒降到 25 秒。"),
-    ], [
-        ("CI 从多久降到多久？", "从 9 分钟降到 `3 分 50 秒`"),
-        ("pnpm install 的变化？", "`从 2 分 10 秒降到 25 秒`"),
-        ("Turborepo 远程缓存上了吗？", "没上：`单仓库单应用收益不大`"),
-    ], storage="db"),
-    S("trae", "01a9d4b2-3e57-7f10-8b62-c5a0e9d14f38", "blog-site", "评论服务连接池", "2026-11-17T22:10:00+08:00", [
-        ("user", "博客评论 API 偶尔 504，日志里有 timeout exceeded when trying to connect。"),
-        ("assistant", "评论服务的 pg Pool max 是 10，而且错误分支漏了 client.release()，连接慢慢被耗光。"),
-        ("user", "修掉泄漏，顺便调大？"),
-        ("assistant", "错误分支改用 try/finally 释放；max 从 10 调到 25，idleTimeoutMillis 30000。数据库是 2 核小机器，不建议再大。"),
-        ("user", "验证一下。"),
-        ("assistant", "用 autocannon 压 60 秒、200 并发，0 个 504，连接数峰值 22。"),
-    ], [
-        ("504 的根因？", "错误分支`漏了 client.release()`"),
-        ("连接池怎么调？", "`max 从 10 调到 25`，`idleTimeoutMillis 30000`"),
-        ("压测结果？", "`0 个 504`，`连接数峰值 22`"),
-    ], storage="db"),
-    S("trae", "01a9f0c7-6d28-7b45-9e81-2a4f7c3d5e06", "weather-bot", "部署到树莓派", "2026-11-23T11:00:00+08:00", [
-        ("user", "weather-bot 想搬到家里的树莓派 4 上跑。"),
-        ("assistant", "用 Python 3.12 建 venv 到 /opt/weather-bot/.venv，写 systemd 单元 /etc/systemd/system/weather-bot.service：Restart=on-failure，RestartSec=10，User=bot。"),
-        ("user", "日志呢？"),
-        ("assistant", "直接走 journald，用 journalctl -u weather-bot -f 查看；SystemMaxUse=200M 限制日志大小。"),
-        ("user", "断网重启会不会起不来？"),
-        ("assistant", "加了 After=network-online.target 和 Wants=network-online.target。拔网线 5 分钟再插回，服务自动恢复。"),
-    ], [
-        ("systemd 单元文件和重启策略？", "`/etc/systemd/system/weather-bot.service`，`Restart=on-failure`，`RestartSec=10`"),
-        ("日志大小限制？", "`SystemMaxUse=200M`"),
-        ("断网问题怎么处理的？", "`After=network-online.target` 和 `Wants=network-online.target`"),
-    ], storage="db"),
-    S("trae", "01aa1e85-0b39-7c63-a7d4-8f2e6b1c9d70", "ledger-cli", "发布 v0.4.2", "2026-11-30T14:30:00+08:00", [
-        ("user", "ledger-cli 准备发 v0.4.2，帮我走一遍发布流程。"),
-        ("assistant", "步骤：更新 CHANGELOG.md（新增 --encoding 参数、四舍五入方式可配置）；cargo set-version 0.4.2；打 tag v0.4.2；cargo-dist 构建 macOS arm64、macOS x86_64、Linux x86_64 三个包。"),
-        ("user", "Homebrew 那边呢？"),
-        ("assistant", "cargo-dist 会自动给 demo/homebrew-tap 提交 formula，SHA256 由 CI 计算。"),
-        ("user", "发完了。"),
-        ("assistant", "GitHub Release 已生成，3 个产物，brew install demo/tap/ledger-cli 验证通过，版本显示 ledger 0.4.2。"),
-    ], [
-        ("CHANGELOG 里写了哪两项新功能？", "`新增 --encoding 参数、四舍五入方式可配置`（分别来自 DSH 的两个会话）"),
-        ("构建了哪三个包？", "`macOS arm64、macOS x86_64、Linux x86_64`"),
-        ("Homebrew 安装命令？", "`brew install demo/tap/ledger-cli`"),
-    ], storage="jsonl"),
-    S("trae", "01aa3b19-7e46-7d82-b5f0-4c8d2e7a1b63", "infra-notes", "Nginx 证书自动续期", "2026-12-04T10:00:00+08:00", [
-        ("user", "上个月证书过期导致家里的服务全挂了，这次想把自动续期弄好。"),
-        ("assistant", "certbot 已经有 certbot.timer，每天两次 renew，但续期后 nginx 没有 reload，还在用旧证书。"),
-        ("user", "加 reload。"),
-        ("assistant", "在 /etc/letsencrypt/renewal/home.example.net.conf 里加 deploy_hook = systemctl reload nginx。certbot renew --dry-run 通过。"),
-        ("user", "再加个提醒吧。"),
-        ("assistant", "加了每周一 09:00 的检查脚本，证书剩余不足 14 天就发通知。当前证书到期日 2027-02-18。"),
-    ], [
-        ("上次证书问题的根因？", "续期后 `nginx 没有 reload`"),
-        ("加的 hook？", "`deploy_hook = systemctl reload nginx`"),
-        ("提醒规则和证书到期日？", "`剩余不足 14 天`发通知；到期日 `2027-02-18`"),
-    ], storage="jsonl"),
 
     # ------------------------------------------------------------------ AgY (6: 4 desktop, 2 CLI)
     S("agy", "3b7f1e95-0c4a-4d28-9f63-a2e8d5b7c140", "garden-planner", "种植日历设计", "2026-11-09T16:00:00+08:00", [
@@ -516,19 +454,6 @@ SESSIONS = [
 
     # ------------------------------------------------------------------ added in round 2: keywords that start with "--"
     # Dated 2026-12-05 so earlier session numbers, date-range counts and per-directory counts stay the same.
-    S("trae", "01aa4f02-9c31-7e57-a8b6-1d0c5e9f2a84", "weather-bot", "天气卡片导出加 --encode 参数", "2026-12-05T09:20:00+08:00", [
-        ("user", "weather-bot 每天推送的天气卡片是 PNG，一张 380 KB，群里有人说用手机流量看着心疼。能不能出 webp？"),
-        ("note", "读取 bot/render_card.py"),
-        ("assistant", "卡片由 Pillow 画好后固定存成 PNG。给 render_card 命令加 --encode <png|webp|jpeg>，默认改为 webp，质量 85。同一张卡片 webp 是 96 KB，约为 PNG 的四分之一。"),
-        ("user", "有的群用的旧版客户端不认 webp 怎么办？"),
-        ("assistant", "在 config.yaml 里按群配置：card_format 字段优先于命令行默认值，旧客户端的群设成 png。--encode 显式传入时又优先于 card_format。"),
-        ("user", "jpeg 留着干嘛？"),
-        ("assistant", "给邮件推送用，有些邮箱预览不显示 webp。jpeg 质量固定 90，透明背景填成白色 #ffffff。单测 test_render_formats 覆盖三种格式，分别断言文件头：webp 以 RIFF 开头，png 以 89 50 4E 47 开头，jpeg 以 FF D8 FF 开头。"),
-    ], [
-        ("--encode 的可选值、默认值和质量？", "`--encode <png|webp|jpeg>`，`默认改为 webp，质量 85`"),
-        ("同一张卡片 PNG 和 webp 各多大？", "PNG `一张 380 KB`，`webp 是 96 KB`"),
-        ("按群配置用哪个字段，优先级怎样？", "`card_format 字段优先于命令行默认值`；`--encode 显式传入时又优先于 card_format`"),
-    ], storage="db"),
     S("codex", "019af3b7-5e60-7c18-9d42-8b1e0f6a3c27", "infra-notes", "监控录像转码：--encoder 怎么选", "2026-12-05T20:30:00+08:00", [
         ("user", "家里 4 路摄像头每天录 60 GB 左右，NAS 快满了。想每晚把前一天的录像转成 HEVC，用 ffmpeg 写个脚本。"),
         ("assistant", "脚本 nvr-archive 接受 --encoder 参数，直接映射到 ffmpeg 的 -c:v。Mac mini 上可选 hevc_videotoolbox（硬件）和 libx265（软件）。"),
@@ -549,28 +474,15 @@ CONFUSABLE = [
     ("同一个问题的两次处理：缓存击穿",
      ["019a7c3e-1f20-7a41-8c55-2b9d0e6f7a10", "4f8e2a91-6b3d-4c07-9e15-d2a7b0c8f364"],
      "Codex 11-12 用互斥锁 + TTL 300 秒随机抖动；一周后 Claude Code 11-19 改成逻辑过期 120 秒。问“现在用的方案”应答后者。"),
-    ("标题完全相同：CI 流水线提速",
-     ["session-5d1e0c3a-7b42-4f19-a8d6-2c9e41b07f13", "019a7c3e-88b1-7c02-9d14-6e3f1a2b4c55"],
-     "DSH 是 ledger-cli（Rust，14 分钟 → 6 分 05 秒）；TRAE 是 harbor-shop（Node，9 分钟 → 3 分 50 秒）。"),
-    ("相似数字：连接池 max",
-     ["019ac2d8-5a1e-7c64-9e03-1b7f5d2a8e49", "01a9d4b2-3e57-7f10-8b62-c5a0e9d14f38"],
-     "harbor-shop 下单接口 10 → 40（Codex）；blog-site 评论服务 10 → 25，根因是连接泄漏（TRAE）。"),
     ("同一个支付回调的前后两步：PayLite",
      ["019a8b52-4c7d-7e13-9a60-5f2c1d8e3b47", "8e4c0b62-7a13-4f5d-b9e8-3d6f1a2c7b94"],
      "Codex 修验签（原始请求体、300 秒时间窗）；AgY 防重放（Redis NX EX 86400、幂等约束）。"),
     ("同一天同一目录：blog-site 2026-11-20",
      ["a7d3c5e8-2f19-4b60-8c41-9e0b6f2d7a13", "b2e9f4a6-8c07-4d31-a5e2-7f1c3b9d0e58"],
      "上午 09:10 改 RSS 全文；晚上 21:30 修 sitemap 漏掉标签页。两个都是 Claude Code，标题取自第一条消息。"),
-    ("ID 前缀冲突（跨平台）：019a7c3e",
-     ["019a7c3e-1f20-7a41-8c55-2b9d0e6f7a10", "019a7c3e-88b1-7c02-9d14-6e3f1a2b4c55"],
-     "`read 019a7c3e` 返回 SESSION_AMBIGUOUS（Codex 与 TRAE 各一个）；加平台前缀或多写几位即可。"),
     ("ID 前缀冲突（同平台）：c0ffee",
      ["c0ffee12-5a8b-4e3f-9d26-1b7c4e0a8f93", "c0ffee34-9d1e-4b72-8a05-3e6f2c8b1d47"],
      "`read c0ffee` 返回 SESSION_AMBIGUOUS（两个都是 Claude Code 的 garden-planner 会话）。"),
-    ("子串陷阱：--encode 和 --encoder",
-     ["01aa4f02-9c31-7e57-a8b6-1d0c5e9f2a84", "019af3b7-5e60-7c18-9d42-8b1e0f6a3c27"],
-     "TRAE 的 weather-bot 讲 `--encode`（卡片图片格式）；Codex 的 infra-notes 讲 `--encoder`（录像转码）。`--encoder` 包含 `--encode`，"
-     "所以搜 `--encode` 两个都命中，搜 `--encoder` 只命中后者。两者都不含 ledger-cli 里的 `--encoding`。"),
     ("同一个目录三个客户端：dotfiles",
      ["session-f27a90bd-4c13-48e5-a0d9-71b6c5e2f308", "e8c4a2f0-1b97-4d53-a6e8-0f3d7b5c9a21", "f4b9e1c6-3d70-4a85-9c2e-7b1d8f0a5e36"],
      "DSH 管 zsh 启动，Claude Code 管 git 别名，AgY（CLI）管 tmux。"),

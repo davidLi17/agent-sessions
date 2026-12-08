@@ -208,14 +208,14 @@ class Read(Base):
         self.assertEqual([m["text"] for m in out["messages"]], ["a", "b"])
 
     def test_ambiguous_across_platforms(self):
-        self.only("codex", "trae")
+        self.only("codex", "claude-code")
         self.fake("codex", {"sessions": [{"id": "01a1", "title": "C", "last": "", "messages": msgs("x")}]})
-        self.fake("trae", {"sessions": [{"id": "01a2", "title": "T", "last": "", "messages": msgs("y")}]})
+        self.fake("claude-code", {"sessions": [{"id": "01a2", "title": "T", "last": "", "messages": msgs("y")}]})
         with self.assertRaises(LookupError) as cm:
             AS.cmd_read(read_ns("01a"))
         self.assertIn("ambiguous", str(cm.exception))
         # platform prefix resolves it
-        self.assertEqual(AS.cmd_read(read_ns("trae:01a", offset=0, limit=1))["platform"], "trae")
+        self.assertEqual(AS.cmd_read(read_ns("claude-code:01a", offset=0, limit=1))["platform"], "claude-code")
 
     def test_not_found(self):
         self.only("dsh")
@@ -272,8 +272,8 @@ ERROR_CASES = [
     (["read", "dsh:session-1", "--head", "0", "--tail", "0"], "CLI_INPUT_ERROR", 2),
     (["read", "nope", "-p", "dsh"], "SESSION_NOT_FOUND", 3),
     (["read", "foo:bar", "-p", "dsh"], "SESSION_NOT_FOUND", 3),
-    (["read", "01a", "-p", "codex,trae"], "SESSION_AMBIGUOUS", 3),
-    (["read", "dsh:session-1", "--char-offset", "100"], "READ_OPTION_UNSUPPORTED", 2),
+    (["read", "01a", "-p", "codex,claude-code"], "SESSION_AMBIGUOUS", 3),
+    (["read", "dsh:session-1", "--char-offset", "100"], "CLI_INPUT_ERROR", 2),
     (["read", "dsh:session-1", "--commentary"], "READ_OPTION_UNSUPPORTED", 2),
     (["read", "dsh:session-1", "--offset", "999"], "READ_OUT_OF_RANGE", 2),
     (["list", "-p", "agy"], "BACKEND_UNAVAILABLE", 1),
@@ -293,8 +293,8 @@ class Output(Base):
         return exit_code, stdout.getvalue(), stderr.getvalue()
 
     def test_error_matrix_and_streams(self):
-        self.only("dsh", "codex", "trae")
-        for name, sid in (("dsh", "session-1"), ("codex", "01a1"), ("trae", "01a2")):
+        self.only("dsh", "codex", "claude-code")
+        for name, sid in (("dsh", "session-1"), ("codex", "01a1"), ("claude-code", "01a2")):
             self.fake(name, {"sessions": [{"id": sid, "title": name, "last": "", "messages": msgs("x", "y")} ]})
         for argv, code, expected_exit in ERROR_CASES:
             with self.subTest(argv=argv):
@@ -302,7 +302,7 @@ class Output(Base):
                 out = json.loads(stdout)
                 self.assertEqual((exit_code, out["status"], out["error"]["code"]), (expected_exit, "error", code))
                 self.assertFalse(out["ok"])
-                self.assertEqual(out["schema_version"], "agent-sessions/2")
+                self.assertEqual(out["schema_version"], "agent-sessions/3")
                 self.assertIn("agent-sessions ", out["error"]["hint"])
                 self.assertTrue(out["error"]["next_command"].startswith("agent-sessions "))
                 self.assertTrue(out["error"]["next_command"].endswith(" --json"))
@@ -380,26 +380,23 @@ class Output(Base):
     def test_message_continuation_and_sample_paging(self):
         self.only("dsh", "agy", "claude-code")
         for name in ("dsh", "agy", "claude-code"):
-            self.fake(name, {"sessions": [{"id": "s1", "title": "title", "last": "", "messages": msgs("a", "b")}],
-                             "read_output": {"messages": [{"ordinal": 0, "role": "user", "text": "rest", "truncated": True,
-                                                           "has_more_chars": False, "char_offset": 100, "original_chars": 104}]}})
-            argv = ["read", "--session", f"{name}:s1", "--offset", "0", "--limit", "1", "--json"]
+            self.fake(name, {"sessions": [{"id": "s1", "title": "title", "last": "", "messages": msgs("x"*104, "b")}]})
+            argv = ["read", "--session", f"{name}:s1", "--offset", "0", "--limit", "1", "--max-chars", "100", "--json"]
             out = json.loads(self.invoke(argv)[1])
-            self.assertNotIn("truncated", out["messages"][0])
-            self.assertEqual(out["messages"][0]["char_offset"], 100)
-            self.assertIsInstance(out["complete"], bool)
-            spec_path = self.root / f"{name}.json"
-            spec_data = json.loads(spec_path.read_text())
-            spec_data["read_output"]["messages"][0].update(has_more_chars=True, next_char_offset=104)
-            spec_path.write_text(json.dumps(spec_data))
-            out = json.loads(self.invoke(argv)[1])
-            command = out["messages"][0]["next_command"]
-            self.assertIn("--ordinal 0" if name == "agy" else "--offset 0 --limit 1", command)
-            self.assertEqual("--char-offset" in command, name != "dsh")
+            message = out["messages"][0]
+            self.assertTrue(message["truncated"])
+            self.assertEqual(message["next_char_offset"], 100)
+            command = message["next_command"]
+            self.assertIn("--ordinal 0", command)
+            self.assertIn("--char-offset 100", command)
             self.assertTrue(command.endswith(" --json"))
+            follow = json.loads(self.invoke(shlex.split(command)[1:])[1])
+            self.assertEqual(follow["messages"][0]["text"], "xxxx")
+            self.assertEqual(follow["messages"][0]["char_offset"], 100)
+            self.assertFalse(follow["complete"])
         self.assertEqual(AS.public_command(["search", "a' b; $(ignored)"], Namespace(json=True)), "agent-sessions search 'a'\"'\"' b; $(ignored)' --json")
 
-    def test_tail_failure_and_backend_partial_read(self):
+    def test_sampling_from_single_scan_and_backend_partial_read(self):
         self.only("codex")
         for spec_extra in ({"fail_tail": True}, {"read_partial": True}, {}):
             with self.subTest(spec_extra=spec_extra):
@@ -407,10 +404,9 @@ class Output(Base):
                 exit_code, stdout, _ = self.invoke(["read", "codex:c1", "--head", "2", "--tail", "3", "--json"])
                 out = json.loads(stdout)
                 self.assertEqual(exit_code, 0)
-                self.assertEqual(out["status"], "partial" if spec_extra else "ok")
-                if spec_extra.get("fail_tail"):
-                    self.assertEqual(out["warnings"][-1]["code"], "TAIL_READ_FAILED")
-                    self.assertEqual(out["returned"], 2)
+                self.assertEqual(out["status"], "partial" if spec_extra.get("read_partial") else "ok")
+                # One scan supplies both ends; a second tail request is no longer needed.
+                self.assertEqual(out["returned"], 5)
                 self.assertEqual(out["next_offset"], 2)
                 self.assertIn("--offset 2", out["next_command"])
         for head, tail, expected in ((0, 3, "hij"), (2, 0, "ab")):
@@ -476,8 +472,8 @@ class PlainErrors(Base):
 
     def setUp(self):
         super().setUp()
-        self.only("dsh", "codex", "trae")
-        for name, sid in (("dsh", "session-1"), ("codex", "01a1"), ("trae", "01a2")):
+        self.only("dsh", "codex", "claude-code")
+        for name, sid in (("dsh", "session-1"), ("codex", "01a1"), ("claude-code", "01a2")):
             self.fake(name, {"sessions": [{"id": sid, "title": name, "last": "", "messages": msgs("x", "y")}]})
 
     def run_both(self, argv):
@@ -699,7 +695,7 @@ class Skill(unittest.TestCase):
         for p in ("claude-code", "codex", "agy"):
             self.assertEqual((by_p[p]["action"], by_p[p]["mode"], by_p[p]["installed"]), ("installed", self.link_mode, True))
             self.assertEqual(Path(by_p[p]["path"]).is_symlink(), self.link_mode == "symlink")
-        for p in ("dsh", "trae"):
+        for p in ("dsh",):
             self.assertEqual((by_p[p]["action"], by_p[p]["installed"]), ("skipped", False))
             self.assertFalse(Path(by_p[p]["path"]).exists())
         self.assertEqual((out["bin"]["action"], out["bin"]["installed"], out["bin"]["in_path"]), ("installed", True, True))
@@ -777,10 +773,10 @@ class Skill(unittest.TestCase):
         self.assertEqual((code_f, out_f["platforms"][0]["action"], out_f["platforms"][0]["mode"]), (0, "updated", self.link_mode))
 
         # Unrelated non-skill directory is never deleted even with --force
-        unrelated = self.home / ".trae" / "skills" / "agent-sessions"
+        unrelated = self.home / ".dsh" / "skills" / "agent-sessions"
         unrelated.mkdir(parents=True)
         (unrelated / "keep.txt").write_text("user data")
-        code_u, stdout_u, _ = self.invoke(["skill", "install", "-p", "trae", "--no-bin", "--force", "--json"])
+        code_u, stdout_u, _ = self.invoke(["skill", "install", "-p", "dsh", "--no-bin", "--force", "--json"])
         out_u = json.loads(stdout_u)
         self.assertEqual((code_u, out_u["error"]["code"]), (1, "SKILL_CONFLICT"))
         self.assertTrue((unrelated / "keep.txt").is_file())
@@ -853,6 +849,7 @@ class Skill(unittest.TestCase):
     def test_windows_launcher_executes_help_and_forwards_chinese_with_exit_code(self):
         self.home = self.base / "测试 Home %VARIABLE%!&"
         shutil.copy2(AS.__file__, self.repo / "scripts" / "agent_sessions.py")
+        shutil.copy2(Path(AS.__file__).with_name("conversation.py"), self.repo / "scripts" / "conversation.py")
         bin_dir = self.base / "test bin"
         args = ["-p", "codex", "--bin-dir", str(bin_dir), "--json"]
         code, stdout, _ = self.invoke(["skill", "install", "--copy", *args])
