@@ -859,9 +859,10 @@ def load_conversation(name, sid, a, *, clean_injected=True):
                            or (total_of(d) is not None and total_of(d) != len(messages)))
     previews = None
     if clean_injected and not getattr(a, "keep_injected", False):
-        previews = [CONVERSATION.user_preview(m["text"]) for m in messages]
+        previews = []
         for message in messages:
-            message["text"] = CONVERSATION.clean_body(message["text"])
+            message["text"], preview = CONVERSATION.body_and_preview(message["text"])
+            previews.append(preview)
     directory = CONVERSATION.make_sections(messages, previews=previews)
     for section in directory:
         section["read_command"] = public_command(["read", f"{name}:{sid}", "--section", section["section"]], a)

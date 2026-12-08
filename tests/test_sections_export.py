@@ -245,6 +245,36 @@ class SectionsExport(unittest.TestCase):
                 self.assertIn(material, exported)
                 self.assertNotIn('真实格式的虚构注入', exported)
 
+    def test_html_void_and_unpaired_tags_do_not_rescan_the_remaining_body(self):
+        sid = '88888888-8888-4888-8888-888888888888'
+        html = '<input name="x">\n' * 4000 + '<br>\n' * 10 + '<custom-widget>\n' * 10
+        body = '<system-reminder>Fictional context</system-reminder>\n' + html
+        write_session(self.home, 'claude-code', sid, [('user', body), ('assistant', 'Fictional answer')])
+        original = CLI.CONVERSATION._TAG
+
+        class CountTagVisits:
+            match = original.match
+            search = original.search
+
+            def __init__(self):
+                self.visits = 0
+
+            def finditer(self, *args, **kwargs):
+                for tag in original.finditer(*args, **kwargs):
+                    self.visits += 1
+                    yield tag
+
+        counter = CountTagVisits()
+        with patch.object(CLI.CONVERSATION, '_TAG', counter):
+            code, out = self.invoke(['read', f'claude-code:{sid}', '--offset', '0', '--limit', '20', '--max-chars', '1000000'])
+            self.assertEqual(code, 0)
+            self.assertEqual(out['messages'][0]['text'], html.rstrip('\n'))
+            code, exported = self.invoke(['export', f'claude-code:{sid}'], structured=False)
+            self.assertEqual(code, 0)
+            self.assertIn(html.rstrip('\n'), exported)
+        # Count actual tag visits instead of setting a machine-dependent time limit.
+        self.assertLess(counter.visits, 20 * 4020)
+
     def test_sections_single_multiple_ranges_and_prelude(self):
         for platform in PLATFORMS:
             for selection, expected in [('3',[3]), ('3,7',[3,7]), ('3-5',[3,4,5]), ('3,3-4',[3,4])]:

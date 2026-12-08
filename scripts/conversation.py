@@ -13,8 +13,31 @@ _INJECTED_TAGS = frozenset({
 _SUPERVISION = re.compile(r'^📋\s*督办\s*[：:]?\s*')
 
 
-def leading_block(text, start=0):
+def block_ranges(text):
+    """Match each opening tag once; unpaired HTML tags have no range."""
+    ranges, pending = {}, {}
+    for tag in _TAG.finditer(text):
+        name = tag[2]
+        if tag[1]:
+            stack = pending.get(name)
+            if stack:
+                opening = stack.pop()
+                ranges[opening.start()] = (name, opening[0], opening.end(), tag.start(), tag.end())
+        elif tag[0].endswith('/>'):
+            ranges[tag.start()] = (name, tag[0], tag.end(), tag.end(), tag.end())
+        else:
+            pending.setdefault(name, []).append(tag)
+    return ranges
+
+
+def leading_block(text, start=0, *, ranges=None):
     """Find one leading paired tag block, including nested blocks of the same name."""
+    if ranges is not None:
+        block = ranges.get(start)
+        if block is None:
+            return None
+        name, opening, body_start, body_end, end = block
+        return name, opening, text[body_start:body_end], end
     opening = _TAG.match(text, start)
     if opening is None or opening[1]:
         return None
@@ -41,12 +64,15 @@ def attribute(opening, name):
 
 def forwarded_blocks(text):
     """Retain forwarded material even when it is nested in a system wrapper."""
+    if '<persona-context' not in text:
+        return []
+    ranges = block_ranges(text)
     blocks, position = [], 0
     while (tag := _TAG.search(text, position)) is not None:
         position = tag.end()
         if tag[1] or tag[2] != 'persona-context' or attribute(tag[0], 'kind') != 'forward':
             continue
-        block = leading_block(text, tag.start())
+        block = leading_block(text, tag.start(), ranges=ranges)
         if block is not None:
             blocks.append(text[tag.start():block[3]])
             position = block[3]
@@ -59,6 +85,7 @@ def strip_injected(text):
     hints = dict(command=None, supervision=False, continuation=False, removed=False)
     if not any('<' + name in text for name in _INJECTED_TAGS):
         return text, hints
+    ranges = block_ranges(text)
     while position < len(text):
         end = position + 1
         at_head = False
@@ -76,7 +103,7 @@ def strip_injected(text):
                 closing = re.compile(r'(?<!`)`{' + str(len(run)) + r'}(?!`)').search(text, position + len(run))
                 end = closing.end() if closing else position + len(run)
         elif text[position] == '<':
-            block = leading_block(text, position)
+            block = leading_block(text, position, ranges=ranges)
             if block is not None:
                 name, opening, body, end = block
                 injected = at_head and name in _INJECTED_TAGS and not (name == 'persona-context' and attribute(opening, 'kind') == 'forward')
@@ -120,21 +147,27 @@ def preview_text(text, hints):
     slash = re.match(r'/[^\s<>]+', remaining)
     if slash or not remaining and hints['command']:
         return f"[命令 {slash[0] if slash else hints['command']}]"[:60]
-    block = leading_block(remaining)
+    block = leading_block(remaining) if remaining.startswith('<persona-context') else None
     if block and block[0] == 'persona-context' and attribute(block[1], 'kind') == 'forward':
         return ('[转发原文] ' + ' '.join(block[2].split()))[:60]
     return ' '.join(remaining.split())[:60] if remaining else '[系统注入]'
 
 
-def clean_body(text):
+def body_and_preview(text):
+    """Prepare both views from one scan of the original body."""
     cleaned, hints = strip_injected(text)
-    return preview_text('', hints) if hints['removed'] and not cleaned.strip() else cleaned
+    preview = preview_text(cleaned, hints)
+    body = preview if hints['removed'] and not cleaned.strip() else cleaned
+    return body, preview
+
+
+def clean_body(text):
+    return body_and_preview(text)[0]
 
 
 def user_preview(text):
     """Use the same injection recognition as read/export, preserving forwarded material."""
-    cleaned, hints = strip_injected(text)
-    return preview_text(cleaned, hints)
+    return body_and_preview(text)[1]
 
 
 def make_sections(messages, previews=None):
