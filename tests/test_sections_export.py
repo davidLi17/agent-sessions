@@ -111,6 +111,43 @@ class SectionsExport(unittest.TestCase):
         self.assertEqual(stderr.getvalue(), '')
         return code, json.loads(stdout.getvalue()) if structured else stdout.getvalue()
 
+    def test_claude_previews_skip_injections_without_changing_sections_or_bodies(self):
+        cases = [
+            ('<persona-context revision="fictional"><note>内部快照</note></persona-context>\n'
+             '<system-reminder>内部提示</system-reminder>\n请把重试次数设为三次。',
+             '请把重试次数设为三次。'),
+            ('<other-context><other-context>嵌套注入</other-context>内部资料</other-context>\n'
+             '用户自己写的需求' + '原话' * 40, ('用户自己写的需求' + '原话' * 40)[:60]),
+            ('<custom-context value="a>b">内部资料</custom-context>请保留这个问题。', '请保留这个问题。'),
+            ('<local-command-caveat>本地命令提示</local-command-caveat>'
+             '<command-name>/compact</command-name><command-message>compact</command-message>'
+             '<command-args></command-args>', '[命令 /compact]'),
+            ('/compact', '[命令 /compact]'),
+            ('<local-command-stdout>Compacted fictional output</local-command-stdout>', '[系统注入]'),
+            ('<system-reminder>只有内部提示</system-reminder>', '[系统注入]'),
+            ('This session is being continued from a previous conversation. Fictional summary.', '[压缩续接]'),
+            ('<session-summary>This session is being continued from a previous conversation.</session-summary>', '[压缩续接]'),
+            ('<persona-context kind="supervision">内部状态</persona-context>\n'
+             '请核对虚构任务的结果。然后补充说明。', '[督办消息] 请核对虚构任务的结果。'),
+            ('<persona-context kind="message-source">{"kind":"supervision"}</persona-context>\n'
+             '📋 督办：检查虚构任务的结果\n（这是系统生成的提示。）', '[督办消息] 检查虚构任务的结果'),
+            ('📋 督办：核实虚构测试结果。第二句话。', '[督办消息] 核实虚构测试结果。'),
+            ('<persona-context kind="supervision">只有内部状态</persona-context>', '[督办消息]'),
+        ]
+        sid = '55555555-5555-4555-8555-555555555555'
+        messages = [item for text, _ in cases for item in [('user', text), ('assistant', '虚构回复')]]
+        write_session(self.home, 'claude-code', sid, messages)
+        code, out = self.invoke(['read', f'claude-code:{sid}', '--offset', '0', '--limit', '1000'])
+        self.assertEqual(code, 0)
+        self.assertEqual([s['preview'] for s in out['directory']], [expected for _, expected in cases])
+        self.assertEqual([s['section'] for s in out['directory']], list(range(1, len(cases)+1)))
+        self.assertEqual([s['message_count'] for s in out['directory']], [2] * len(cases))
+        self.assertEqual([m['text'] for m in out['messages']], [text for _, text in messages])
+        self.assertTrue(out['complete'])
+        code, exported = self.invoke(['export', f'claude-code:{sid}'], structured=False)
+        self.assertEqual(code, 0)
+        self.assertTrue(all(text in exported for text, _ in cases))
+
     def test_long_short_directory_and_all_assistant_replies(self):
         for platform in PLATFORMS:
             with self.subTest(platform=platform):
