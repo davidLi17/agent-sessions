@@ -2,7 +2,7 @@
 
 一条命令只读检索本机四个 AI 编程客户端的历史会话：**DSH（DeepSeek Harness）**、**Codex**、**Claude Code**、**AgY（Antigravity）**。
 
-![agent-sessions 全景架构图](assets/overview-four.png)
+![agent-sessions 全景架构图](assets/overview-detail.png)
 
 同一件事常常分散在好几个客户端里：上周在 Codex 定了方案，昨天在 Claude Code 改了一半，今天又在 Antigravity 里接着问。`agent-sessions` 让你（或你的 Agent）拿一个会话 ID 就能读，拿一个关键词就能四端一起搜。
 
