@@ -149,6 +149,16 @@ class Process(unittest.TestCase):
         self.assertEqual(p.returncode, 2)
         self.assertIn("✗", p.stderr)
 
+    @unittest.skipIf(AS.WINDOWS, "the Windows installer uses a .cmd launcher instead of a symlink")
+    def test_cli_runs_through_symlinked_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            link = Path(tmp) / "agent-sessions"
+            link.symlink_to(Path(AS.__file__).resolve())
+            p = subprocess.run([sys.executable, "-B", str(link), "--help"],
+                               capture_output=True, encoding="utf-8", timeout=10)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("usage: agent-sessions", p.stdout)
+
     def test_backend_utf8_and_invalid_bytes(self):
         env = {"PYTHONUTF8": "0", "PYTHONIOENCODING": "ascii:strict"}
         script = ("import os, sys; print(os.environ['PYTHONUTF8']); print('中文'); "
