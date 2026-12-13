@@ -6,6 +6,10 @@
 
 同一件事常常分散在好几个客户端里：上周在 Codex 定了方案，昨天在 Claude Code 改了一半，今天又在 Antigravity 里接着问。`agent-sessions` 让你（或你的 Agent）拿一个会话 ID 就能读，拿一个关键词就能四端一起搜。
 
+<p align="center">
+  <img src="assets/session-search-flow.png" width="640" alt="用户一句话找回做视频的对话，AI 理解意图、筛选并核对原文，agent-sessions 统一检索 Codex、Claude Code、DSH 和 Antigravity 的本地记录">
+</p>
+
 - **ID 自动识别平台**：`agent-sessions read 2876e311` 会并发去四个平台找，不用先说它是哪家的。
 - **四端并发全量搜索**：结果按最近活跃排序，每条带命中片段和可直接执行的 `read` 命令。
 - **对 Agent 友好的报错**：每个错误都有稳定错误码、退出码和一条参数已填好的下一步命令；拼错子命令时直接给回改好的原命令。
