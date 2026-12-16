@@ -1,15 +1,15 @@
 # agent-sessions
 
-一条命令只读检索本机四个 AI 编程客户端的历史会话：**DSH（DeepSeek Harness）**、**Codex**、**Claude Code**、**AgY（Antigravity）**。
+一条命令只读检索本机七个 AI 编程客户端的历史会话：**DSH（DeepSeek Harness）**、**Codex**、**Claude Code**、**AgY（Antigravity）**、**Pi**、**Oh My Pi（OMP）**、**Freehand**。
 
 ![agent-sessions 全景架构图](assets/overview-detail.png)
 
-同一件事常常分散在好几个客户端里：上周在 Codex 定了方案，昨天在 Claude Code 改了一半，今天又在 Antigravity 里接着问。`agent-sessions` 让你（或你的 Agent）拿一个会话 ID 就能读，拿一个关键词就能四端一起搜。
+同一件事常常分散在好几个客户端里：上周在 Codex 定了方案，昨天在 Claude Code 改了一半，今天又在 Antigravity 里接着问。`agent-sessions` 让你（或你的 Agent）拿一个会话 ID 就能读，拿一个关键词就能一起搜。
 
-- **ID 自动识别平台**：`agent-sessions read 2876e311` 会并发去四个平台找，不用先说它是哪家的。
-- **四端并发全量搜索**：结果按最近活跃排序，每条带命中片段和可直接执行的 `read` 命令。
+- **ID 自动识别平台**：`agent-sessions read 2876e311` 会并发去各平台找，不用先说它是哪家的。
+- **跨平台并发全量搜索**：结果按最近活跃排序，每条带命中片段和可直接执行的 `read` 命令。
 - **对 Agent 友好的报错**：每个错误都有稳定错误码、退出码和一条参数已填好的下一步命令；拼错子命令时直接给回改好的原命令。
-- **够快**：四个平台并发查询，DSH 压缩日志多进程并行解压。600 多个 DSH 会话加 600 多个 Codex 会话的规模下，`list` 约 1～2 秒，全量 `search` 约 2～4 秒（[复现方法和实测](#性能复现)）。
+- **够快**：各平台并发查询，DSH 压缩日志多进程并行解压。600 多个 DSH 会话加 600 多个 Codex 会话的规模下，`list` 约 1～2 秒，全量 `search` 约 2～4 秒（[复现方法和实测](#性能复现)）。
 - **纯 Python 标准库**：只读、不联网、不写缓存。
 
 > 也是一个 Skill：整个目录放进 `~/.claude/skills/`（或 Codex、Antigravity 的 skills 目录），Agent 就会在“找之前聊过的”“读一下这个会话”这类请求时自动使用。
@@ -40,7 +40,7 @@ git clone https://github.com/davidLi17/agent-sessions
 agent-sessions doctor
 ```
 
-`skill install` 会自动检测本机已有的客户端目录（DSH、Codex、Claude Code、Antigravity），把 Skill 软链过去，同时把命令链到 `~/.local/bin/agent-sessions`。
+`skill install` 会自动检测本机已有的客户端目录（DSH、Codex、Claude Code、Antigravity、Pi、OMP、Freehand），把 Skill 软链过去，同时把命令链到 `~/.local/bin/agent-sessions`。
 
 ### Windows（PowerShell）
 
@@ -58,7 +58,7 @@ Windows 安装器会生成 `~/.local/bin/agent-sessions.cmd`。系统禁止创�
 
 ```bash
 agent-sessions skill install                # 自动为本机已有的客户端补齐 Skill
-agent-sessions skill install -p codex,agy   # 只装到指定客户端（加 --all 为全部四个客户端创建目录）
+agent-sessions skill install -p codex,agy   # 只装到指定客户端（加 --all 为全部客户端创建目录）
 agent-sessions skill status                 # 查看各客户端与命令入口的安装状态
 agent-sessions skill uninstall              # 移除已安装的 Skill 和命令入口
 ```
@@ -67,12 +67,22 @@ agent-sessions skill uninstall              # 移除已安装的 Skill 和命令
 
 ## 用法
 
+Pi、OMP 和 Freehand 可用 `-p pi,omp,freehand` 选择，`oh-my-pi` 是 `omp` 的别名（会话 ID 前缀也适用）。三个后端支持 `list`、`search`、`read`、`export` 和 `doctor`：
+
+| 平台 | 默认会话目录 | 自定义上级目录 |
+| --- | --- | --- |
+| Pi | `~/.pi/agent/sessions` | `PI_CODING_AGENT_DIR` |
+| OMP | `~/.omp/agent/sessions` | `OMP_CODING_AGENT_DIR` |
+| Freehand | `~/.freehand/sessions` | `FREEHAND_HOME` |
+
+只读取本地 Pi/OMP 会话 JSONL 和 Freehand 的 `transcript.json`，不读取压缩归档。搜索和导出包含已保存的用户与助手文字，不包含工具输出或推理。`--recent-only` 在这三个平台上各扫描最近修改的最多 100 个会话文件。
+
 ```bash
 agent-sessions read <会话ID>                    # 短会话整段；长会话首4条+尾8条+目录
 agent-sessions read agy:2876e311 --section 3,7    # 按用户提问跳读，也支持 3-5
 agent-sessions export agy:2876e311 --section 3-5 -o handoff.md
 agent-sessions read agy:2876e311 --offset 20 --limit 20
-agent-sessions search "CDN" --limit 5           # 四个平台一起搜
+agent-sessions search "CDN" --limit 5           # 所有平台一起搜
 agent-sessions search "hint" -p agy,codex --since 2026-12-01
 agent-sessions search --query=--encode          # 关键词以 - 开头时，用 = 接在 --query 后面
 agent-sessions list --workspace ~/code/my-app   # 某个目录下最近的会话

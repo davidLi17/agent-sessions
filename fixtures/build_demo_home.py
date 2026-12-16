@@ -44,6 +44,7 @@ TZ = timezone(timedelta(hours=8))
 UTC = timezone.utc
 # Variables that would send a backend somewhere other than the demo HOME.
 LEAKY_ENV = ("DSH_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "AGY_HOME",
+             "PI_CODING_AGENT_DIR", "OMP_CODING_AGENT_DIR", "FREEHAND_HOME",
              "AGENT_SESSIONS_BACKENDS", "AGENT_SESSIONS_PLAIN_ERRORS")
 LABEL = {"dsh": "DSH", "codex": "Codex", "claude-code": "Claude Code", "agy": "AgY"}
 
