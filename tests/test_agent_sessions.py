@@ -121,7 +121,8 @@ class Helpers(unittest.TestCase):
     def test_iso_time(self):
         self.assertEqual(AS.iso_time(1796000000000), AS.iso_time(1796000000))
         self.assertTrue(AS.iso_time("2026-12-03T01:00:00Z").startswith("2026-12-03T09:00:00+08:00"))
-        self.assertIsNone(AS.iso_time(None))
+        for value in (None, 0, False, "invalid", 10**100, "1970-01-01T00:00:00Z"):
+            self.assertIsNone(AS.iso_time(value))
 
     def test_bound_time_adds_timezone(self):
         self.assertEqual(AS.bound_time("2026-12-01"), "2026-12-01T00:00:00+08:00")
@@ -321,7 +322,11 @@ class Output(Base):
                     self.assertEqual(out["error"]["details"]["suggestions"][0]["command"], "agent-sessions read x --json")
                     self.assertEqual(out["error"]["next_command"], "agent-sessions --help --json")
                 if code == "SESSION_AMBIGUOUS":
-                    self.assertEqual([c["session_id"] for c in out["error"]["details"]["candidates"]], ["01a1", "01a2"])
+                    self.assertEqual([c["session_id"] for c in out["error"]["details"]["candidates"]], ["01a2", "01a1"])
+                    self.assertEqual(out["error"]["next_command"], "agent-sessions list -p codex,claude-code --json")
+                    for row in out["error"]["details"]["candidates"]:
+                        self.assertNotIn(row["session_id"], out["error"]["hint"] + out["error"]["next_command"])
+                        self.assertNotIn("export", row)
         with patch.object(AS, "fan_out", side_effect=AssertionError("validation must precede fan-out")):
             for argv in (["list", "--since", "yesterday"], ["read", "dsh:missing", "--char-offset", "2"]):
                 self.assertEqual(self.invoke([*argv, "--json"])[0], 2)
@@ -330,6 +335,148 @@ class Output(Base):
         self.assertIn("✗ Missing --query\n  Hint:", stderr)
         self.assertIn("\n  Next: agent-sessions ", stderr)
         self.assertNotIn("--json", stderr)
+
+    def test_ambiguity_rebuilds_selectors_and_sorts_activity(self):
+        for name, stamp in (("codex", 1796000000000), ("claude-code", 1795000000000),
+                            ("dsh", 0), ("agy", 1794000000000)):
+            self.fake(name, {"sessions": [{"id": "same", "title": "untrusted\n\t--raw", "messages": msgs("x")}],
+                             "read_output": {"session": {"id": "same", "title": "title\n\x1b--bad",
+                                                         "cwd": "foo\rbar", "updated_at_ms": stamp}}})
+        for flags in (["--offset", "0", "--limit", "1", "--char-offset", "0"],
+                      ["--head", "0", "--tail", "2"], ["--ordinal", "0", "--char-offset", "1"],
+                      ["--section", "1,3-5"]):
+            argv = ["-p=cc", "read", "-pall", "sa", "--session=sa", "--commentary", "--raw",
+                    "--keep-injected", "--max-chars=4000", *flags, "--json"]
+            code, stdout, _ = self.invoke(argv)
+            self.assertEqual(code, 3)
+            error = json.loads(stdout)["error"]
+            rows = error["details"]["candidates"]
+            self.assertEqual([r["platform"] for r in rows], ["codex", "claude-code", "agy", "dsh"])
+            self.assertEqual(error["details"]["total_candidates"], 4)
+            self.assertIn("--commentary", error["hint"])
+            for row in rows:
+                args = shlex.split(row["read"])[1:]
+                self.assertEqual(args[:2], ["read", row["platform"] + ":same"])
+                self.assertEqual(row["title"], "title --bad")
+                self.assertEqual(row["workspace"], "foo bar")
+                self.assertNotIn("--bad", args)
+                self.assertEqual("--commentary" in args, row["platform"] in ("agy", "codex"))
+                for value in flags + ["--json", "--keep-injected", "--raw", "--max-chars", "4000"]:
+                    self.assertIn(value, args)
+                parsed = AS.build_parser().parse_args(args)
+                self.assertIsNone(parsed.session_named)
+                self.assertIsNone(parsed.platform)
+
+    def test_ambiguity_legacy_truncation_and_partial_detection(self):
+        legacy = AS.backend_failure("agy", "Ambiguous session prefix: " + ", ".join(f"x{i}" for i in range(10)))
+        timeout = AS.backend_failure("codex", "timeout", code="BACKEND_TIMEOUT")
+        with patch.object(AS, "fan_out", return_value={"agy": legacy, "codex": timeout}):
+            err = json.loads(self.invoke(["read", "x", "--json"])[1])["error"]
+        self.assertEqual(err["next_command"], "agent-sessions list -p agy --json")
+        self.assertIsNone(err["details"]["total_candidates"])
+        self.assertTrue(err["details"]["candidates_truncated"])
+        self.assertEqual(err["details"]["failed_platforms"], ["codex"])
+        self.assertNotIn("--max-chars", err["details"]["candidates"][0]["read"])
+        for value in (["read", "--session="], ["read", "cc:"], ["export", "agy:  "]):
+            with patch.object(AS, "fan_out") as fan:
+                code, out, _ = self.invoke([*value, "--json"])
+                self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "CLI_INPUT_ERROR"))
+                fan.assert_not_called()
+        with patch.object(AS, "run_backend", return_value=legacy), self.assertRaises(AS.CliError) as exc:
+            AS.load_conversation("agy", "x", read_ns("x"))
+        self.assertEqual(exc.exception.code, "SESSION_IDENTITY_UNCONFIRMED")
+
+    def test_structured_error_streams_and_counts(self):
+        payload = dict(code="SESSION_AMBIGUOUS", message="Ambiguous", candidates=["x1", "x2"],
+                       total_candidates=13, candidates_truncated=True)
+        bad = json.dumps(dict(code="UNRECOGNIZED", error="oops"))
+        for stdout, stderr in [("invalid", json.dumps({"error": payload})),
+                               (json.dumps(dict(payload, error="ambiguous")), bad)]:
+            with patch.object(AS, "spawn_backend", return_value=subprocess.CompletedProcess([], 2, stdout, stderr)):
+                result = AS._run_backend("claude-code", [])
+            self.assertEqual(result["code"], "SESSION_AMBIGUOUS")
+            err = AS.ambiguity_error(read_ns("x"), "x", {"claude-code": result, "agy": {"ok": True, "data": {"id": "x"}}})
+            self.assertEqual(err.details["total_candidates"], 14)
+            self.assertTrue(err.details["candidates_truncated"])
+            self.assertEqual(len(err.details["candidates"]), 3)
+        with patch.object(AS, "spawn_backend", return_value=subprocess.CompletedProcess([], 2, bad, "")):
+            self.assertEqual(AS._run_backend("dsh", [])["code"], "BACKEND_ERROR")
+
+    def test_merge_before_limit_and_block_unresolved_candidates(self):
+        rows = [dict(session_id=f"x{i}", last_activity=1795000000+i) for i in range(10)]
+        rows[9].update(status="identity_conflict", header_id="different")
+        rows[8].update(status="multiple_sources", source_count=2, source_dirs=["one", "two"])
+        rows[7].update(status="missing_body")
+        failure = AS.backend_failure("dsh", "ambiguous", code="SESSION_AMBIGUOUS",
+                                     backend_error=dict(candidates=rows, total_candidates=10, candidates_truncated=False))
+        probe = {"dsh": failure, "agy": {"ok": True, "data": {"id": "x9", "updated_at_ms": 1796000000000}}}
+        with patch.object(AS, "fan_out", return_value=probe):
+            code, out, _ = self.invoke(["export", "x", "--json"])
+        self.assertEqual(code, 3)
+        details = json.loads(out)["error"]["details"]
+        self.assertEqual(details["total_candidates"], 11)
+        self.assertTrue(details["candidates_truncated"])
+        shown = details["candidates"]
+        self.assertEqual(len(shown), 10)
+        self.assertEqual(shown[0]["platform"], "agy")
+        self.assertEqual(shown[-1]["session_id"], "x1")
+        for row in shown[1:4]:
+            self.assertNotIn("read", row)
+            self.assertNotIn("export", row)
+
+    def test_json_help_tree_options_and_examples(self):
+        for path in ([], ["read"], ["skill"], ["skill", "install"], ["search"], ["list"], ["doctor"],
+                     ["export"], ["skill", "status"], ["skill", "uninstall"]):
+            with self.subTest(path=path):
+                code, stdout, stderr = self.invoke([*path, "--json", "--help"])
+                self.assertEqual((code, stderr), (0, ""))
+                self.assertNotIn("==SUPPRESS==", stdout)
+                doc = json.loads(stdout)
+                self.assertEqual((doc["command"], doc["status"], doc["ok"]), ("help", "ok", True))
+                schema = doc["help"]
+                self.assertEqual(schema["path"], ["agent-sessions", *path])
+                self.assertEqual(schema["name"], schema["path"][-1])
+                self.assertTrue(schema["description"])
+                self.assertTrue(schema["usage"].startswith(" ".join(schema["path"])))
+                self.assertIn(["--json", "--text"], schema["mutually_exclusive"])
+                self.assertTrue(schema["examples"])
+                for example in schema["examples"]:
+                    AS.build_parser().parse_args(shlex.split(example)[1:])
+                options = {o["long"]: o for o in schema["options"]}
+                self.assertFalse(options["--help"]["takes_value"])
+                self.assertTrue(options["--platform"]["takes_value"])
+                self.assertEqual(options["--platform"]["short"], "-p")
+                if path == ["search"]:
+                    self.assertFalse(options["--recent-only"]["takes_value"])
+                    self.assertIn("agent-sessions search --query=--encode", schema["examples"])
+                if path == ["read"]:
+                    self.assertEqual(options["--max-chars"]["default"], 4000)
+                    self.assertEqual(schema["arguments"][0]["name"], "session")
+                if path in ([], ["skill"]):
+                    self.assertTrue(schema["subcommands"])
+                    self.assertTrue(all(sub["description"] for sub in schema["subcommands"]))
+
+    def test_help_order_native_help_typos_and_literal_queries(self):
+        for argv, name in ((["--help", "--json"], "agent-sessions"), (["read", "--json", "-h"], "read"),
+                           (["-p", "codex", "skill", "--platform=agy", "install", "--help", "--json"], "install")):
+            self.assertEqual(json.loads(self.invoke(argv)[1])["help"]["name"], name)
+        stdout = io.StringIO()
+        with self.assertRaises(SystemExit) as exc, redirect_stdout(stdout):
+            AS.main(["--help"])
+        self.assertEqual(exc.exception.code, 0)
+        self.assertTrue(stdout.getvalue().startswith("usage: agent-sessions"))
+        for argv in (["--json", "--text", "--help"], ["serch", "--json", "--help"],
+                     ["skill", "instal", "--help", "--json"], ["search", "--", "--help", "--json"]):
+            code, out, _ = self.invoke(argv)
+            self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "CLI_PARSE_ERROR"))
+            if "serch" in argv:
+                self.assertEqual(json.loads(out)["error"]["details"]["suggestion"], "search")
+        self.only("codex")
+        self.fake("codex", {"sessions": []})
+        literal = self.invoke(["search", "--query=--help", "--json"])
+        self.assertEqual(json.loads(literal[1])["query"], "--help")
+        next_cmd = json.loads(self.invoke(["rd", "x", "--json"])[1])["error"]["next_command"]
+        self.assertEqual(json.loads(self.invoke(shlex.split(next_cmd)[1:])[1])["command"], "help")
 
     def test_partial_diagnostics_aliases_and_doctor(self):
         self.only("dsh")
@@ -498,7 +645,7 @@ class PlainErrors(Base):
                 self.assertEqual((n_err, p_err), ("", ""))
                 if code == "SESSION_AMBIGUOUS":
                     # candidate IDs are facts about the error; their ready-made read commands are guidance
-                    self.assertEqual([c["session_id"] for c in plain["error"]["details"]["candidates"]], ["01a1", "01a2"])
+                    self.assertEqual([c["session_id"] for c in plain["error"]["details"]["candidates"]], ["01a2", "01a1"])
                     self.assertIn("read", normal["error"]["details"]["candidates"][0])
                 if "serch" in argv or "--limt" in argv:
                     self.assertIn("suggestion", normal["error"]["details"])
@@ -510,6 +657,24 @@ class PlainErrors(Base):
                     self.assertEqual(normal["error"]["details"]["suggestions"][0]["value"], "read")
                     self.assertNotIn("suggestions", plain["error"]["details"])
                     self.assertNotIn("Candidates", p_out)
+
+    def test_ambiguous_plain_export_preserves_facts_and_strips_nested_raw(self):
+        for command in ("read", "export"):
+            (_, normal, _), (_, plain, _) = self.run_both([command, "01a", "--json"])
+            self.assertEqual(json.loads(plain)["command"], command)
+            for row in json.loads(plain)["error"]["details"]["candidates"]:
+                self.assertEqual(set(row), {"session_id", "platform", "title", "last_activity", "workspace"})
+            first = json.loads(normal)["error"]["details"]["candidates"][0]
+            self.assertIn("read", first)
+            self.assertEqual("export" in first, command == "export")
+            (_, _, full), (code, out, short) = self.run_both([command, "01a", "--text"])
+            self.assertEqual((code, out, short), (3, "", full.splitlines()[0] + "\n"))
+            self.assertIn("1. [claude-code]", full)
+        raw = json.dumps({"candidates": [{"read": "r", "export": "e", "session_id": "s"}],
+                          "raw": json.dumps([{"hint": "h", "next_command": "n"}])})
+        cleaned = json.loads(AS.strip_guidance({"raw": raw})["raw"])
+        self.assertEqual(cleaned["candidates"], [{"session_id": "s"}])
+        self.assertEqual(json.loads(cleaned["raw"]), [{}])
 
     def test_text_mode_prints_only_the_message(self):
         (n_exit, n_out, n_err), (p_exit, p_out, p_err) = self.run_both(["search", "--text"])

@@ -396,7 +396,7 @@ DASH_KEYWORDS = [
     ("search --encoding", "--encoding", "CLI_PARSE_ERROR", 2, [CSV_FIX],
      "已有会话（ledger-cli），和 `--encoder` 互不命中"),
 ]
-GUIDANCE = {"hint", "next_command", "suggestion", "suggestions", "read", "read_args"}
+GUIDANCE = {"hint", "next_command", "suggestion", "suggestions", "read", "read_args", "export"}
 
 
 def guidance_keys(value):

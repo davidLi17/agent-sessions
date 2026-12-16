@@ -104,6 +104,158 @@ class ZstdTests(unittest.TestCase):
         popen.assert_not_called()
 
 
+class AmbiguityTests(unittest.TestCase):
+    def check_result(self, details, count):
+        self.assertEqual(details['code'], 'SESSION_AMBIGUOUS')
+        self.assertEqual(details['total_candidates'], count)
+        self.assertEqual(details['candidates_truncated'], count > 10)
+        rows = details['candidates']
+        self.assertEqual(len(rows), min(count, 10))
+        for row in rows:
+            self.assertTrue({'session_id', 'title', 'workspace', 'last_activity'} <= row.keys())
+        return rows
+
+    def test_catalog_resolution_no_body_reads(self):
+        for name in ('codex', 'agy'):
+            backend = load_backend(name)
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                store = backend.Store(tmp)
+                (Path(tmp) / 'session_index.jsonl').touch()
+                store.messages = Mock(side_effect=AssertionError('unexpected body read'))
+                store.rollout = Mock(side_effect=AssertionError('unexpected rollout'))
+                for count in (2, 10, 12):
+                    records = [dict(id=f'x{i}', updated_at_ms=i * 100000000000, title=f't{i}',
+                                    cwd='/here', workspaces=['/here']) for i in reversed(range(count))]
+                    store.catalog = Mock(return_value=records)
+                    with self.assertRaisesRegex(backend.HistoryError, 'Session not found'):
+                        store.resolve('absent')
+                    self.assertEqual(store.resolve('x1')['id'], 'x1')
+                    with self.assertRaisesRegex(backend.HistoryError, 'Ambiguous session prefix') as exc:
+                        store.resolve('x')
+                    rows = self.check_result(exc.exception.details, count)
+                    self.assertEqual(rows[0]['title'], f't{count-1}')
+                    self.assertEqual(rows[0]['workspace'], '/here')
+                    if count <= 10:
+                        self.assertIsNone(rows[-1]['last_activity'])
+                store.messages.assert_not_called()
+                store.rollout.assert_not_called()
+
+    def test_codex_unindexed_duplicate_rollouts_do_not_open_bodies(self):
+        codex = load_backend('codex')
+        sid = '11111111-1111-4111-8111-111111111111'
+        with tempfile.TemporaryDirectory() as tmp, patch.object(codex, 'rollout_input') as opener:
+            for folder in codex.ROLLOUT_DIRS:
+                path = Path(tmp) / folder / f'rollout-{sid}.jsonl'
+                path.parent.mkdir()
+                path.touch()
+            with self.assertRaises(codex.HistoryError) as exc:
+                codex.Store(tmp).resolve(sid)
+            row, = self.check_result(exc.exception.details, 1)
+            self.assertEqual((row['status'], row['source_count']), ('multiple_sources', 2))
+            self.assertEqual(len(set(row['source_dirs'])), 2)
+            opener.assert_not_called()
+
+    def test_agy_merged_catalog_and_preview(self):
+        agy = load_backend('agy')
+        with tempfile.TemporaryDirectory() as desktop, tempfile.TemporaryDirectory() as cli:
+            multi = agy.MultiStore([desktop, cli])
+            shared = dict(id='x1', title='', preview='preview', workspaces=['/project'],
+                          updated_at_ms=0, updated_at=None, has_transcript=False)
+            multi.stores[0].catalog = Mock(return_value=[shared, dict(shared, id='x2')])
+            multi.stores[1].catalog = Mock(return_value=[dict(shared, has_transcript=True, updated_at_ms=1796000000000)])
+            self.assertTrue(multi.resolve('x1')['has_transcript'])
+            with self.assertRaises(agy.HistoryError) as exc:
+                multi.resolve('x')
+            first, second = self.check_result(exc.exception.details, 2)
+            self.assertEqual((first['title'], first['workspace'], first['last_activity']),
+                             ('preview', '/project', 1796000000000))
+            self.assertNotIn('status', first)
+            self.assertEqual(second['status'], 'missing_body')
+
+    def test_claude_file_budget_exact_duplicate_and_corrupt(self):
+        cc = load_backend('claude-code')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / 'projects' / 'demo'
+            project.mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, 'No matching'):
+                cc.select(root, 'x', False)
+            for i in range(12):
+                path = project / f'x{i}.jsonl'
+                event = dict(type='user', cwd='/demo', timestamp=f'2026-11-{20-i:02}T10:00:00Z',
+                             message=dict(role='user', content=f'Question {i}'))
+                path.write_text(json.dumps(event) if i else 'bad json')
+                os.utime(path, (100+i, 100+i))
+                if i+1 not in (2, 10, 12):
+                    continue
+                with patch.object(cc, 'metadata', wraps=cc.metadata) as scan:
+                    self.assertEqual(cc.select(root, 'x1', False)[0].stem, 'x1')
+                    scan.assert_not_called()
+                    with self.assertRaises(cc.AmbiguousSession) as exc:
+                        cc.select(root, 'x', False)
+                    rows = self.check_result(exc.exception.details, i+1)
+                    self.assertEqual(scan.call_count, len(rows))
+                    self.assertTrue(all(c.kwargs['want_messages'] is False for c in scan.call_args_list))
+                    if i == 1:
+                        self.assertEqual(rows[0]['status'], 'metadata_error')
+                        self.assertEqual(rows[1]['title'], 'Question 1')
+                    if i == 11:
+                        self.assertEqual([r['session_id'] for r in rows], [f'x{j}' for j in range(11, 1, -1)])
+            other = project.parent / 'other'
+            other.mkdir()
+            (other / 'x1.jsonl').touch()
+            with self.assertRaises(cc.AmbiguousSession) as exc:
+                cc.select(root, 'x1', False)
+            row, = self.check_result(exc.exception.details, 1)
+            self.assertEqual((row['source_count'], row['status']), (2, 'multiple_sources'))
+            self.assertEqual(len(set(row['source_dirs'])), 2)
+
+    def test_dsh_file_budget_exact_duplicate_and_header_conflict(self):
+        dsh = load_backend('dsh')
+
+        def load(path, *, keep_text=True):
+            sid = path.parent.name
+            if sid == 'x0':
+                raise ValueError('bad log')
+            return dict(id='other' if sid == 'x2' else sid, workspace='/demo', title=sid,
+                        last_activity=f'2026-11-{20-int(sid[1:]):02}T10:00:00Z', _activity=1,
+                        _messages=[], total_messages=1)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(dsh, 'zstd', Mock()), \
+                patch.object(dsh, 'load_session', side_effect=load) as scan:
+            args = dsh.parser().parse_args(['--root', tmp, 'read', '--session', 'x'])
+            with self.assertRaisesRegex(ValueError, 'session selector matched 0 logs'):
+                dsh.run(args)
+            for i in range(12):
+                path = Path(tmp) / 'demo' / f'x{i}' / 'session.v4.jsonl.zstd'
+                path.parent.mkdir(parents=True)
+                path.touch()
+                os.utime(path, (100+i, 100+i))
+                if i+1 not in (2, 10, 12):
+                    continue
+                scan.reset_mock()
+                details, code = dsh.run(args)
+                self.assertEqual(code, 2)
+                rows = self.check_result(details, i+1)
+                self.assertEqual(scan.call_count, len(rows))
+                self.assertTrue(all(c.kwargs['keep_text'] is False for c in scan.call_args_list))
+                if i == 1:
+                    self.assertEqual(rows[0]['status'], 'metadata_error')
+                if i == 11:
+                    self.assertEqual([r['session_id'] for r in rows], [f'x{j}' for j in range(11, 1, -1)])
+                    self.assertEqual(rows[-1]['status'], 'identity_conflict')
+            args.session = 'x2'
+            self.assertEqual(dsh.run(args)[0]['code'], 'SESSION_IDENTITY_UNCONFIRMED')
+            args.session = 'x1'
+            self.assertEqual(dsh.run(args)[0]['id'], 'x1')
+            duplicate = Path(tmp) / 'other/x1/session.v4.jsonl.zstd'
+            duplicate.parent.mkdir(parents=True)
+            duplicate.touch()
+            row, = self.check_result(dsh.run(args)[0], 1)
+            self.assertEqual((row['source_count'], row['status']), (2, 'multiple_sources'))
+            self.assertEqual(len(set(row['source_dirs'])), 2)
+
+
 class StdioTests(unittest.TestCase):
     def run_cli(self, name, root, *args):
         return subprocess.run(

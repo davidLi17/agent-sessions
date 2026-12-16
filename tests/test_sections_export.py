@@ -111,6 +111,66 @@ class SectionsExport(unittest.TestCase):
         self.assertEqual(stderr.getvalue(), '')
         return code, json.loads(stdout.getvalue()) if structured else stdout.getvalue()
 
+    def run_candidate_cli(self, argv, *, expected=3):
+        # Exercise the printed tokens verbatim, including the CLI's pipe/Markdown defaults.
+        result = subprocess.run([sys.executable, '-B', CLI.__file__, *argv], env={**os.environ, **self.env},
+                                capture_output=True, encoding='utf-8', timeout=30)
+        self.assertEqual(result.returncode, expected, result.stderr or result.stdout)
+        self.assertEqual(result.stderr, '')
+        return result.stdout
+
+    def test_export_ambiguity_preserves_format_path_and_section(self):
+        # The same full ID exists in four stores. Only run generated commands in this temporary home.
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "test $HOME ' --json.md"
+            args = ['export', SHORT, '--section', '1', '--keep-injected']
+            stdout = self.run_candidate_cli([*args, '-o', str(target)])
+            self.assertFalse(target.exists())
+            rows = json.loads(stdout)['error']['details']['candidates']
+            self.assertEqual(len(rows), 4)
+            for row in rows:
+                preview = shlex.split(row['read'])[1:]
+                export = shlex.split(row['export'])[1:]
+                self.assertEqual(preview[0], 'read')
+                self.assertNotIn('--output=' + str(target), preview)
+                self.assertEqual(export, ['export', row['platform'] + ':' + SHORT, '--section', '1',
+                                          '--keep-injected', '--output=' + str(target)])
+            stdout = self.run_candidate_cli(args)
+            fileless = json.loads(stdout)['error']['details']['candidates'][0]
+            markdown = self.run_candidate_cli(shlex.split(fileless['export'])[1:], expected=0)
+            self.assertIn('short question', markdown)
+            self.assertTrue(markdown.startswith('#'))
+            self.assertFalse(target.exists())
+            self.run_candidate_cli(shlex.split(rows[0]['export'])[1:], expected=0)
+            self.assertEqual(target.read_text(encoding='utf-8'), markdown)
+            out = json.loads(self.run_candidate_cli([*args, '--output=--json', '--json']))
+            row = out['error']['details']['candidates'][0]
+            self.assertEqual(shlex.split(row['export'])[-2:], ['--output=--json', '--json'])
+
+    def test_ambiguous_read_replays_explicit_max_chars_only(self):
+        for flags, expected in [([], 6000), (['--max-chars=4000'], 4000), (['--max=4000'], 4000)]:
+            out = json.loads(self.run_candidate_cli(['read', SHORT, *flags, '--json']))
+            row = out['error']['details']['candidates'][0]
+            argv = shlex.split(row['read'])[1:]
+            self.assertEqual('--max-chars' in argv, bool(flags))
+            preview = json.loads(self.run_candidate_cli(argv, expected=0))
+            self.assertEqual(len(preview['messages'][1]['text']), expected)
+
+    def test_same_id_sources_do_not_offer_circular_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for project in ('one', 'two'):
+                jsonl(root / 'projects' / project / 'dup.jsonl', [])
+            with patch.dict(self.env, CLAUDE_CONFIG_DIR=str(root)):
+                for command in ('read', 'export'):
+                    out = json.loads(self.run_candidate_cli([command, 'cc:dup', '--json']))
+                    details = out['error']['details']
+                    self.assertEqual(details['total_candidates'], 1)
+                    row, = details['candidates']
+                    self.assertEqual((row['status'], row['source_count']), ('multiple_sources', 2))
+                    self.assertNotIn('read', row)
+                    self.assertNotIn('export', row)
+
     def test_claude_previews_and_keep_injected_preserve_original_sections_and_bodies(self):
         cases = [
             ('<persona-context revision="fictional"><note>内部快照</note></persona-context>\n'

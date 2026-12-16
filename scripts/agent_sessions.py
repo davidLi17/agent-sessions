@@ -129,8 +129,8 @@ HINTS = {
 # AGENT_SESSIONS_PLAIN_ERRORS=1 keeps only code, message and factual details in errors: the baseline
 # ("A") arm when evaluating how much next-step guidance helps agents recover. Unset = normal output.
 PLAIN_ERRORS_ENV = "AGENT_SESSIONS_PLAIN_ERRORS"
-# suggestion/suggestions: typo fixes and ranked candidates with ready-made commands; read/read_args: per-candidate commands.
-GUIDANCE_KEYS = frozenset({"hint", "next_command", "suggestion", "suggestions", "read", "read_args"})
+# suggestion/suggestions: typo fixes and ranked candidates with ready-made commands; read/read_args/export: per-candidate commands.
+GUIDANCE_KEYS = frozenset({"hint", "next_command", "suggestion", "suggestions", "read", "read_args", "export"})
 
 
 def plain_errors() -> bool:
@@ -143,13 +143,14 @@ def strip_guidance(value, key=None):
         return {k: strip_guidance(v, k) for k, v in value.items() if k not in GUIDANCE_KEYS}
     if isinstance(value, list):
         return [strip_guidance(v) for v in value]
-    if key == "raw" and isinstance(value, str) and value.lstrip().startswith("{"):
+    if key == "raw" and isinstance(value, str) and value.lstrip().startswith(("{", "[")):
         try:
             decoded = json.loads(value)
         except json.JSONDecodeError:
             return value
-        if isinstance(decoded, dict) and GUIDANCE_KEYS & decoded.keys():
-            return json.dumps(strip_guidance(decoded), ensure_ascii=False)
+        clean = strip_guidance(decoded)
+        if clean != decoded:
+            return json.dumps(clean, ensure_ascii=False)
     return value
 
 
@@ -219,6 +220,18 @@ def emit(out, as_text=False):
     if as_text and out["status"] == "error":
         err = out["error"]
         lines = [f"✗ {err['message']}"]
+        if err["code"] == "SESSION_AMBIGUOUS" and "hint" in err:
+            for i, row in enumerate(err["details"]["candidates"], 1):
+                lines.append(f"  {i}. [{row['platform']}] {row['last_activity'] or '?'}  "
+                             f"{row['workspace'] or '?'}  {row['title'] or '?'}")
+                if "status" in row:
+                    lines.append(f"     {row['session_id']} ({row['status']})")
+                    lines.extend(f"     {path}" for path in row.get("source_dirs", []))
+                if "read" in row:
+                    label = "Preview" if "export" in row else "Read"
+                    lines.append(f"     {label}: {row['read']}")
+                if "export" in row:
+                    lines.append(f"     Export: {row['export']}")
         if "hint" in err:
             lines.append(f"  Hint: {err['hint']}")
         if "next_command" in err:
@@ -261,7 +274,7 @@ def split_platform_id(value: str) -> tuple[str | None, str]:
 
 def iso_time(value) -> str | None:
     """Normalize any backend timestamp (ISO, epoch s, epoch ms) to ISO +08:00."""
-    if value in (None, ""):
+    if not value or isinstance(value, bool):
         return None
     try:
         if isinstance(value, (int, float)):
@@ -270,9 +283,9 @@ def iso_time(value) -> str | None:
         d = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
         if d.tzinfo is None:
             d = d.replace(tzinfo=TZ)
-        return d.astimezone(TZ).isoformat(timespec="seconds")
-    except (ValueError, TypeError, OSError):
-        return str(value)
+        return d.astimezone(TZ).isoformat(timespec="seconds") if d.timestamp() else None
+    except (ValueError, TypeError, OSError, OverflowError):
+        return None
 
 
 def bound_time(value: str | None) -> str | None:
@@ -350,7 +363,7 @@ def backend_failure(name, message, exit_code=None, raw=None, code="BACKEND_ERROR
         except json.JSONDecodeError:
             pass
     if isinstance(message, dict):
-        details["backend_error"] = message
+        details.setdefault("backend_error", message)
         message = message.get("message", str(message))
     message = str(message)
     if code == "BACKEND_ERROR":
@@ -424,17 +437,26 @@ def _run_backend(name: str, argv: list[str]) -> dict:
         return backend_failure(name, f"timeout after {timeout}s", code="BACKEND_TIMEOUT")
     except OSError as err:
         return backend_failure(name, str(err))
-    try:
-        data = json.loads(p.stdout) if p.stdout.strip() else None
-    except json.JSONDecodeError:
-        data = None
-    if not isinstance(data, dict):
+    # Claude Code sends its entire error object on stderr. Never let diagnostics
+    # override valid stdout, or promote stderr to a successful response.
+    for stream, raw in enumerate((p.stdout, p.stderr) if p.returncode else (p.stdout,)):
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            break
+    else:
         return backend_failure(name, (p.stderr or p.stdout).strip() or "Backend returned no JSON object", p.returncode)
-    if p.returncode not in (0, 1) or data.get("error"):
-        result = backend_failure(name, data.get("error", p.stderr or str(data)), p.returncode, raw=p.stdout or p.stderr)
-        if data.get("hint") or data.get("next_command") or data.get("candidates"):
-            result["details"]["backend_error"] = {**data, **result["details"].get("backend_error", {})}
-        return result
+    if p.returncode not in (0, 1) or data.get("error") or stream == 1:
+        nested = data.get("error")
+        info = {**data, **nested} if isinstance(nested, dict) else data
+        code = info.get("code")
+        if code not in ("SESSION_AMBIGUOUS", "SESSION_NOT_FOUND", "SESSION_IDENTITY_UNCONFIRMED",
+                        "READ_OUT_OF_RANGE", "BACKEND_TIMEOUT", "BACKEND_MISSING"):
+            code = "BACKEND_ERROR"
+        message = nested or data.get("message") or p.stderr or str(data)
+        return backend_failure(name, message, p.returncode, raw=raw, code=code, backend_error=info)
     return {"ok": True, "exit": p.returncode, "partial": p.returncode == 1 or bool(data.get("partial")), "data": data}
 
 
@@ -476,7 +498,7 @@ def filter_args(name: str, a) -> list[str]:
 
 def norm_session(name: str, s: dict, a=None) -> dict:
     ws = first(s, "workspace", "cwd")
-    if ws is None and s.get("workspaces"):
+    if ws is None and isinstance(s.get("workspaces"), list) and s["workspaces"]:
         ws = s["workspaces"][0]
     sid = first(s, "session_id", "id")
     return {
@@ -759,41 +781,150 @@ def check_read_options(name, sid, a):
                                     "supported_platforms": [n for n, b in BACKENDS.items() if key in b["read_flags"]]}, exit_code=2)
 
 
+def display_value(value, limit):
+    if not isinstance(value, str):
+        return None
+    clean = " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", " ", value).split())
+    return (clean if len(clean) <= limit else clean[:limit-1] + "…") or None
+
+
+def candidate_command(a, command, platform, sid):
+    tokens = [command, f"{platform}:{sid}"]
+    if getattr(a, "section", None) is not None:
+        tokens += opt_value("--section", a.section)
+    if getattr(a, "keep_injected", False):
+        tokens.append("--keep-injected")
+    if command == "export":
+        if a.output is not None:
+            tokens.append("--output=" + a.output)
+    elif getattr(a, "command", "read") == "read":
+        for key in ("head", "tail", "offset", "limit", "ordinal", "char_offset"):
+            value = getattr(a, key, None)
+            if value is not None:
+                tokens += ["--" + key.replace("_", "-"), str(value)]
+        if getattr(a, "_max_chars_explicit", False):
+            tokens += ["--max-chars", str(a.max_chars)]
+        if getattr(a, "raw", False):
+            tokens.append("--raw")
+        if getattr(a, "commentary", False) and "commentary" in BACKENDS[platform]["read_flags"]:
+            tokens.append("--commentary")
+    if getattr(a, "text", False):
+        tokens.append("--text")
+    elif json_mode(a) and (command == "read" or getattr(a, "_json_explicit", False)):
+        tokens.append("--json")
+    return "agent-sessions " + shlex.join(tokens)
+
+
 def ambiguity_candidates(name, r, a):
     if r["ok"]:
-        meta = r["data"].get("session") or r["data"]
-        session = norm_session(name, meta, a)
-        return [{key: session[key] for key in ("platform", "session_id", "title", "last_activity", "read")}]
-    err = r["error"]
-    backend = (r.get("details") or {}).get("backend_error") or {}
-    candidates = backend.get("candidates")
-    if candidates:
-        out = []
-        for candidate in candidates:
-            meta = candidate if isinstance(candidate, dict) else {"id": candidate}
-            session = norm_session(name, meta, a)
-            if session["session_id"]:
-                out.append({key: session[key] for key in ("platform", "session_id", "title", "last_activity", "read")})
-        return out
-    match = re.search(r"(?:Ambiguous session prefix|ID prefix is ambiguous|session selector matched \d+ logs):\s*(.*)", err, re.I | re.S)
-    ids = [item.strip().strip("'\"") for item in match[1].split(",")] if match else []
-    return [{"platform": name, "session_id": sid, "title": None, "read": public_command(["read", f"{name}:{sid}"], a)}
-            for sid in ids if re.fullmatch(r"[\w.-]+", sid)]
+        candidates = [r["data"].get("session") or r["data"]]
+    else:
+        backend = r.get("details", {}).get("backend_error", {})
+        candidates = backend.get("candidates")
+        if not isinstance(candidates, list):
+            match = re.search(r"(?:Ambiguous session prefix|ID prefix is ambiguous|session selector matched \d+ logs):\s*(.*)",
+                              r["error"], re.I | re.S)
+            ids = [item.strip().strip("'\"") for item in match[1].split(",")] if match else []
+            candidates = [sid for sid in ids if re.fullmatch(r"[\w.-]+", sid)]
+    rows = {}
+    for candidate in candidates:
+        meta = candidate if isinstance(candidate, dict) else {"id": candidate}
+        session = norm_session(name, meta)
+        sid = session["session_id"]
+        if not isinstance(sid, str) or not sid.strip():
+            continue
+        if sid in rows:
+            row = rows[sid]
+            row.update(status="multiple_sources", source_count=row.get("source_count", 1) + 1)
+            continue
+        row = rows[sid] = dict(platform=name, session_id=sid, last_activity=session["last_activity"],
+                               title=display_value(session["title"], 160), workspace=display_value(session["workspace"], 400))
+        if meta.get("status") in ("multiple_sources", "identity_conflict", "missing_body", "metadata_error"):
+            row["status"] = meta["status"]
+            for key in ("source_count", "header_id"):
+                if key in meta:
+                    row[key] = meta[key]
+            if meta.get("source_dirs"):
+                row["source_dirs"] = [display_value(path, 400) for path in meta["source_dirs"]]
+        elif meta.get("has_transcript") is False:
+            row["status"] = "missing_body"
+    return list(rows.values())
+
+
+def ambiguity_error(a, sid, probe):
+    platforms, failed, candidates = [], [], []
+    total, truncated, known = 0, False, True
+    for name, result in probe.items():
+        if not result["ok"] and result.get("code") != "SESSION_AMBIGUOUS":
+            if result.get("code") != "SESSION_NOT_FOUND":
+                failed.append(name)
+            continue
+        platforms.append(name)
+        rows = ambiguity_candidates(name, result, a)
+        candidates.extend(rows)
+        if result["ok"]:
+            total += 1
+            continue
+        info = result.get("details", {}).get("backend_error", {})
+        count = info.get("total_candidates")
+        if isinstance(count, int) and count >= len(rows):
+            total += count
+            truncated |= count > len(rows)
+        else:
+            known = False
+        truncated |= bool(info.get("candidates_truncated")) or (len(rows) >= 10 and count is None)
+
+    # Stable secondary order also covers candidates with no usable timestamp.
+    candidates.sort(key=lambda c: (c["platform"], c["session_id"]))
+    candidates.sort(key=sort_key, reverse=True)
+    truncated |= len(candidates) > 10
+    shown = candidates[:10]
+    omitted = []
+    for row in shown:
+        if "status" in row:
+            continue
+        name = row["platform"]
+        row["read"] = candidate_command(a, "read", name, row["session_id"])
+        if getattr(a, "command", None) == "export":
+            row["export"] = candidate_command(a, "export", name, row["session_id"])
+        if getattr(a, "commentary", False) and "commentary" not in BACKENDS[name]["read_flags"]:
+            if name not in omitted:
+                omitted.append(name)
+
+    details = dict(candidates=shown, total_candidates=total if known else None, candidates_truncated=truncated)
+    hint = ("Choose by title, time and workspace in details.candidates and run only the matching agent-sessions command. "
+            "If unsure, use a longer ID prefix or restrict the platform. The list command only shows recent sessions.")
+    if shown and not any("read" in row for row in shown):
+        hint = ("Check the source status and directories in details.candidates before retrying. "
+                "The agent-sessions list command only shows recent sessions.")
+    if truncated or not known:
+        hint += " Only known candidates are shown. Narrow the results with a longer prefix."
+    if omitted:
+        hint += " Omitted unsupported --commentary for " + ", ".join(omitted) + "."
+    if failed:
+        details["failed_platforms"] = failed
+        hint += " Could not check: " + ", ".join(failed) + "."
+    command = public_command(["list", "-p", ",".join(platforms)], a)
+    if getattr(a, "text", False):
+        command += " --text"
+    return CliError("SESSION_AMBIGUOUS", f"ID prefix is ambiguous: {display_value(sid, 160)}", hint=hint,
+                    next_command=command, details=details, exit_code=3)
 
 
 def resolve(a) -> tuple[str, str, dict]:
     """Find which platform owns the ID. Returns (platform, id, probe data)."""
     forced, sid = split_platform_id(a.session)
+    if not sid.strip():
+        raise CliError("CLI_INPUT_ERROR", "Session ID must not be blank", details={"argument": "--session"}, exit_code=2)
     selected = parse_platforms(a.platform)
     names = [forced] if forced else selected
     probe = fan_out({n: ["read", "--session", sid, "--offset", "0", "--limit", "1", "--max-chars", "1"] for n in names})
     hits = {n: r for n, r in probe.items() if r["ok"]}
-    amb = [n for n, r in probe.items() if not r["ok"] and r.get("code") == "SESSION_AMBIGUOUS"]
-    if amb or len(hits) > 1:
-        cands = [c for n in names if n in hits or n in amb for c in ambiguity_candidates(n, probe[n], a)]
-        command = cands[0]["read"] if cands else public_command(["list", "-p", ",".join(amb or hits)], a)
-        raise CliError("SESSION_AMBIGUOUS", f"ID prefix is ambiguous: {sid}", next_command=command,
-                       details={"candidates": cands[:10], "candidates_truncated": len(cands) > 10}, exit_code=3)
+    if len(hits) > 1 or any(r.get("code") == "SESSION_AMBIGUOUS" for r in probe.values()):
+        raise ambiguity_error(a, sid, probe)
+    for name, result in probe.items():
+        if result.get("code") == "SESSION_IDENTITY_UNCONFIRMED":
+            raise backend_error(name, result, a, sid)
     if not hits:
         failed = [n for n in names if probe[n].get("code") != "SESSION_NOT_FOUND"]
         if failed:
@@ -839,6 +970,9 @@ def load_conversation(name, sid, a, *, clean_injected=True):
         argv.append("--commentary")
     r = run_backend(name, argv)
     if not r["ok"]:
+        if r.get("code") == "SESSION_AMBIGUOUS":
+            raise CliError("SESSION_IDENTITY_UNCONFIRMED", "Multiple sources appeared while reading",
+                           details={"platform": name, "session_id": sid}, exit_code=3)
         raise backend_error(name, r, a, sid)
     d = r["data"]
     meta = d.get("session") if isinstance(d.get("session"), dict) else d
@@ -911,7 +1045,7 @@ def cmd_read(a):
     maximum = a.max_chars
     if default and short_session:
         mode, positions = "full", list(range(total))
-        if maximum == 4000 and not any(v.split("=", 1)[0] == "--max-chars" for v in getattr(a, "_argv", [])):
+        if maximum == 4000 and not getattr(a, "_max_chars_explicit", False):
             maximum = 12000
     elif sampled:
         head, tail = (4, 8) if default else (a.head or 0, a.tail or 0)
@@ -1650,6 +1784,13 @@ def iso_bound(value):
     return value
 
 
+class ReadMaxChars(argparse.Action):
+    """An explicit 4000 limits even short sessions. Preserve that distinction on retry."""
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace.max_chars = values
+        namespace._max_chars_explicit = True
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = Parser(prog="agent-sessions",
                                 description="Read-only history across DSH, Codex, Claude Code and AgY.")
@@ -1703,7 +1844,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--limit", type=argument_type("--limit", pos_int))
     r.add_argument("--ordinal", type=argument_type("--ordinal", nonneg_int), help="single message by backend ordinal/step index")
     r.add_argument("--char-offset", type=argument_type("--char-offset", nonneg_int))
-    r.add_argument("--max-chars", type=argument_type("--max-chars", pos_int), default=4000)
+    r.add_argument("--max-chars", type=argument_type("--max-chars", pos_int), action=ReadMaxChars, default=4000)
     r.add_argument("--commentary", action="store_true", help="include assistant progress messages")
     r.add_argument("--section", help="section numbers: 3, 3,7 or 3-5")
     r.add_argument("--keep-injected", action="store_true", help="retain original system injection blocks in message bodies")
@@ -1748,11 +1889,75 @@ def build_parser() -> argparse.ArgumentParser:
     sk_rm.add_argument("--all", dest="all_platforms", action="store_true", help="check all 4 clients")
     no_bin_help = "keep the CLI launcher" if WINDOWS else "keep ~/.local/bin/agent-sessions"
     sk_rm.add_argument("--no-bin", action="store_true", help=no_bin_help)
+
+    p.examples = ["agent-sessions list --limit 10", "agent-sessions read c0ffee"]
+    d.examples = ["agent-sessions doctor --json"]
+    l.examples = ["agent-sessions list -p codex,agy --limit 5"]
+    s.examples = ["agent-sessions search CDN", "agent-sessions search --query=--encode"]
+    r.examples = ["agent-sessions read cc:c0ffee34 --section 1 --json"]
+    e.examples = ["agent-sessions export cc:c0ffee34 --section 1 -o handoff.md"]
+    sk.examples = ["agent-sessions skill status", "agent-sessions skill install"]
+    sk_ins.examples = ["agent-sessions skill install -p codex"]
+    sk_st.examples = ["agent-sessions skill status --json"]
+    sk_rm.examples = ["agent-sessions skill uninstall -p codex"]
     return p
+
+
+def resolve_help_parser(root, pre):
+    parser, path, choice_help = root, [root.prog], None
+    seen_help = False
+    tokens = iter(pre)
+    for token in tokens:
+        if token in ("--help", "-h"):
+            seen_help = True
+            continue
+        if token.startswith("-"):
+            flag, sep, _ = token.partition("=")
+            action = parser._option_string_actions.get(flag)
+            if action and action.nargs != 0 and not sep:
+                next(tokens, None)
+            continue
+        sub = next((a for a in parser._actions if isinstance(a, argparse._SubParsersAction)), None)
+        if sub is None:
+            continue  # positional argument of a leaf command
+        if token not in sub.choices:
+            if not seen_help:
+                return None  # let argparse report the typo and offer corrections
+            break
+        choice_help = next((c.help for c in sub._choices_actions if c.dest == token), None)
+        path.append(token)
+        parser = sub.choices[token]
+    return parser, path, choice_help
+
+
+def build_help_schema(parser, path, choice_help):
+    subcommands, arguments, options = [], [], []
+    for action in parser._actions:
+        flags = action.option_strings
+        if action.help == argparse.SUPPRESS:
+            continue
+        if isinstance(action, argparse._SubParsersAction):
+            subcommands.extend(dict(name=c.dest, description=c.help) for c in action._choices_actions
+                               if c.help != argparse.SUPPRESS)
+        elif not flags:
+            arguments.append(dict(name=action.dest, required=action.required, nargs=action.nargs,
+                                  description=action.help))
+        else:
+            options.append(dict(flags=flags, short=next((f for f in flags if not f.startswith("--")), None),
+                                long=next((f for f in flags if f.startswith("--")), None),
+                                takes_value=action.nargs != 0, required=action.required,
+                                default=None if action.default == argparse.SUPPRESS else action.default,
+                                choices=list(action.choices) if action.choices is not None else None,
+                                description=action.help))
+    groups = [[a.option_strings[0] for a in g._group_actions] for g in parser._mutually_exclusive_groups]
+    return dict(name=path[-1], path=path, description=parser.description or choice_help,
+                usage=parser.format_usage().strip().removeprefix("usage: "), subcommands=subcommands,
+                arguments=arguments, options=options, mutually_exclusive=groups, examples=parser.examples)
 
 
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    pre = argv[:argv.index("--")] if "--" in argv else argv
     as_text = "--json" not in argv and ("--text" in argv or sys.stdout.isatty())
     sub = next((token for token in argv if token in ("read", "search", "list", "doctor", "skill", "export")), None)
     a = argparse.Namespace(command=sub, json=not as_text, _argv=argv)
@@ -1762,8 +1967,16 @@ def main(argv=None) -> int:
             disable_suggestions(p)
         p._command = sub
         Parser._argv = argv  # subparsers are separate instances; share the raw argv for typo fixes
+        if "--json" in pre and ("-h" in pre or "--help" in pre):
+            if "--text" in pre:
+                p.error("argument --text: not allowed with argument --json")
+            target = resolve_help_parser(p, pre)
+            if target:
+                emit(envelope({"command": "help", "help": build_help_schema(*target)}))
+                return 0
         a = p.parse_args(argv)
         a._argv = argv
+        a._json_explicit = "--json" in pre
         a.json = not as_text
         if "--json" in argv and "--text" in argv:
             p.error("argument --text: not allowed with argument --json")
@@ -1780,7 +1993,7 @@ def main(argv=None) -> int:
         parse_platforms(getattr(a, "platform", None))
         out = {"doctor": cmd_doctor, "list": cmd_list, "search": cmd_search, "read": cmd_read, "skill": cmd_skill, "export": cmd_export}[a.command](a)
         out = envelope(out)
-        if a.command == "export" and "markdown" in out and "--json" not in argv:
+        if a.command == "export" and "markdown" in out and not a._json_explicit:
             print(out["markdown"], end="")
         else:
             emit(out, as_text)

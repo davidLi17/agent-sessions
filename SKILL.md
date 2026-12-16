@@ -29,6 +29,10 @@ Windows 在仓库目录执行 `python -B scripts/agent_sessions.py skill install
 
 在终端里默认输出可读文本，被程序调用时默认输出 JSON；`--text` / `--json` 可强制指定。
 
+### 读取命令定义
+
+`agent-sessions --json --help` 和 `agent-sessions --help --json` 均返回 `command: "help"`。可逐层查看 `read --json -h`、`skill --json --help`、`skill install --json --help`。读取 `help.path`（含根命令的数组）、`usage`、`subcommands`、`arguments`、`options`、`mutually_exclusive` 和 `examples`。按 `options[].takes_value` 判断选项是否带值。单独传 `--help` 仍显示文本。只有 `--` 之前的显式帮助和 JSON 开关会触发结构化帮助。
+
 ### 先看目录，再跳读：`read`
 
 1. 先执行 `agent-sessions read <会话ID>`。完整 ID、唯一前缀、`平台:ID` 都可用；平台别名为 `cc`、`claude`、`antigravity`。ID 有歧义时看 `SESSION_AMBIGUOUS` 的候选，不猜来源。
@@ -63,7 +67,14 @@ agent-sessions export <会话ID> -o handoff.md        # 新建 UTF-8 文件
 
 ## 输出与报错
 
-JSON 模式下 stdout 只有一个 JSON 文档，成功和失败都带 `schema_version`、`status`（`ok` / `partial` / `error`）和 `ok`。出错时 `error` 里有 `code`、`message`、`hint`、`next_command`、`details`：`hint` 说明怎么处理，`next_command` 是参数已填好、复制就能跑的下一条命令。文本模式的错误写 stderr，依次为 `✗ message`、`  Hint:`、`  Next:`。
+JSON 模式下 stdout 只有一个 JSON 文档，成功和失败都带 `schema_version`、`status`（`ok` / `partial` / `error`）和 `ok`。出错时 `error` 里有 `code`、`message`、`hint`、`next_command`、`details`：`hint` 说明怎么处理，`next_command` 是参数已填好、复制就能跑的下一条命令。文本模式的错误写 stderr，依次为 `✗ message`、歧义候选（如有）、`  Hint:`、`  Next:`。
+
+遇到 `SESSION_AMBIGUOUS` 时，先对照 `error.details.candidates` 每项的 `platform`、`session_id`、`title`、`last_activity` 和 `workspace` 选定会话。排序只用于展示，禁止默认选择第一项。
+
+- 确定目标后执行该行的 `read`。导出时用它预览同一节，再执行该行的 `export`。只有导出命令携带输出文件路径。Claude Code 和 DSH 的候选命令会省去不支持的 `--commentary`。
+- 每个平台优先匹配完整 ID。`total_candidates` 按平台和完整 ID 计数，旧后端无法确认时为 `null`。`failed_platforms` 列出未能检查的平台。遇到 `multiple_sources` 时核对 `source_dirs`。身份冲突、正文缺失或元数据损坏时，先检查来源。
+- 最多展示 10 项，按最后活跃时间降序，时间未知的排最后。Claude Code 和 DSH 分别超过 10 个不同 ID 时先按文件修改时间预选。若 `candidates_truncated` 为真或仍无法判断，补长前缀或限定平台。`next_command` 只浏览命中平台的近期会话，可能看不到目标。
+- 设置 `AGENT_SESSIONS_PLAIN_ERRORS=1` 时，JSON 保留候选事实并移除引导命令，文本只显示首行错误。
 
 ```json
 {"schema_version":"agent-sessions/3","command":"read","status":"error","ok":false,"error":{"code":"SESSION_NOT_FOUND","message":"session not found: missing","hint":"Search for the session: `agent-sessions search missing --json`.","next_command":"agent-sessions search missing --json","details":{"tried":{}}}}
@@ -77,7 +88,7 @@ JSON 模式下 stdout 只有一个 JSON 文档，成功和失败都带 `schema_v
 | READ_OPTION_UNSUPPORTED | 2 | 平台不支持该读取选项；附 `supported_platforms` |
 | READ_OUT_OF_RANGE | 2 | 分页、序号或字符位置超出范围 |
 | SESSION_NOT_FOUND | 3 | 会话未找到；`details.tried` 列出各平台原因 |
-| SESSION_AMBIGUOUS | 3 | ID 匹配多个会话或平台；附候选与各自的读取命令 |
+| SESSION_AMBIGUOUS | 3 | ID 匹配多个会话、平台或来源，详情见候选列表 |
 | BACKEND_MISSING | 1 | 后端脚本缺失 |
 | BACKEND_TIMEOUT | 1 | 后端超时；hint 给出加大 `AGENT_SESSIONS_TIMEOUT` 的重试命令 |
 | BACKEND_ERROR | 1 | 后端执行失败或输出无效 |

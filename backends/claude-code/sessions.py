@@ -134,13 +134,60 @@ def metadata(path, derived, warnings, want_messages=False):
             'total_messages': count, 'derived': derived}
     return data, messages
 
+class AmbiguousSession(ValueError):
+    def __init__(self, candidates, total):
+        super().__init__('Ambiguous session prefix: ' + ', '.join(c['session_id'] for c in candidates))
+        self.details = dict(code='SESSION_AMBIGUOUS', candidates=candidates,
+                            total_candidates=total, candidates_truncated=total > 10)
+
+
+def file_mtime(item):
+    try:
+        return item[0].stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
 def select(root, session, derived):
-    matches = [(p, d) for p, d in files(root, derived) if session_id(p, d).startswith(session)]
-    if not matches:
+    groups = {}
+    for path, is_derived in files(root, derived):
+        sid = session_id(path, is_derived)
+        if sid.startswith(session):
+            groups.setdefault(sid, []).append((path, is_derived))
+    if session in groups:
+        groups = {session: groups[session]}
+    if not groups:
         raise ValueError('No matching session found in selected root')
-    if len(matches) != 1:
-        raise ValueError('Ambiguous session prefix: ' + ', '.join(session_id(p, d) for p, d in matches[:10]))
-    return matches[0]
+    if len(groups) == 1:
+        sources = next(iter(groups.values()))
+        if len(sources) == 1:
+            return sources[0]
+
+    # Select by file age before scanning JSONL. Never open more than one file per ID.
+    if len(groups) > 10:
+        ids = sorted(groups, key=lambda sid: (-max(map(file_mtime, groups[sid])), sid))[:10]
+    else:
+        ids = sorted(groups)
+    candidates = []
+    for sid in ids:
+        sources = groups[sid]
+        row = dict(session_id=sid, title=None, last_activity=None, workspace=None)
+        if len(sources) > 1:
+            row.update(status='multiple_sources', source_count=len(sources),
+                       source_dirs=[str(p.parent) for p, _ in sources])
+        else:
+            warnings = []
+            try:
+                meta, _ = metadata(*sources[0], warnings, want_messages=False)
+                row.update(title=meta['title'] or None, last_activity=meta['last_activity'] or None,
+                           workspace=meta['workspace'] or None)
+                if not meta['total_messages']:
+                    row['status'] = 'metadata_error' if warnings else 'missing_body'
+            except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+                row['status'] = 'metadata_error'
+        candidates.append(row)
+    raise AmbiguousSession(candidates, len(groups))
+
 
 def bounded(text, maximum, char_offset=0):
     part = text[char_offset:char_offset + maximum]
@@ -235,11 +282,6 @@ def run(args):
     candidate_total = len(paths)
     search_next = None
     if args.command == 'search' and not args.session:
-        def file_mtime(item):
-            try:
-                return item[0].stat().st_mtime
-            except OSError:
-                return 0
         paths.sort(key=file_mtime, reverse=True)
         start = args.session_offset
         paths = paths[start:start + args.max_sessions]
@@ -306,7 +348,7 @@ def main():
         print(json.dumps(out,ensure_ascii=False))
         return 1 if out.get('partial') or out.get('warnings') else 0
     except (ValueError, OSError) as exc:
-        print(json.dumps({'error':str(exc)},ensure_ascii=False),file=sys.stderr)
+        print(json.dumps({'error': str(exc), **getattr(exc, 'details', {})}, ensure_ascii=False),file=sys.stderr)
         return 2
 
 if __name__ == '__main__':

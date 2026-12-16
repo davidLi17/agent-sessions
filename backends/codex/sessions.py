@@ -19,7 +19,9 @@ except ImportError:
 
 
 class HistoryError(Exception):
-    pass
+    def __init__(self, message, **details):
+        super().__init__(message)
+        self.details = details
 
 
 ROLLOUT_DIRS = ('sessions', 'archived_sessions')
@@ -287,8 +289,15 @@ class Store:
                 canonical = rollout_session_meta(stream.readline(1024 * 1024), path)['id']
             return dict(id=canonical, title='', rollout_path=str(path), metadata_source=str(path),
                         archived=path.is_relative_to(self.root / 'archived_sessions'))
-        if len(matches) != 1:
-            raise HistoryError('Ambiguous session prefix: ' + ', '.join(r['id'] for r in matches) if matches else 'Session not found: ' + prefix)
+        if not matches:
+            raise HistoryError('Session not found: ' + prefix)
+        if len(matches) > 1:
+            candidates = [dict(session_id=r['id'], title=r.get('title') or None,
+                               last_activity=r.get('updated_at_ms') or None, workspace=r.get('cwd') or None)
+                          for r in matches[:10]]
+            raise HistoryError('Ambiguous session prefix: ' + ', '.join(c['session_id'] for c in candidates),
+                               code='SESSION_AMBIGUOUS', candidates=candidates,
+                               total_candidates=len(matches), candidates_truncated=len(matches) > 10)
         return matches[0]
 
     def rollout(self, session):
@@ -324,7 +333,13 @@ class Store:
                 for suffix in ('.jsonl', '.jsonl.zst'):
                     paths.extend(self.root.glob(f'{folder}/**/*{sid}{suffix}'))
         paths = [p.resolve() for p in paths if p.is_file()]
-        if len(paths) != 1:
+        if len(paths) > 1:
+            row = dict(session_id=sid, title=session.get('title') or None,
+                       last_activity=session.get('updated_at_ms') or None, workspace=session.get('cwd') or None,
+                       status='multiple_sources', source_count=len(paths), source_dirs=[str(p.parent) for p in paths])
+            raise HistoryError('Ambiguous session prefix: ' + sid, code='SESSION_AMBIGUOUS',
+                               candidates=[row], total_candidates=1, candidates_truncated=False)
+        if not paths:
             raise HistoryError(f'Legacy source count={len(paths)} for {sid}; need exactly one rollout')
         if not any(paths[0].is_relative_to(self.root / folder) for folder in ('sessions', 'archived_sessions')):
             raise HistoryError('Legacy source resolves outside session directories')
@@ -818,7 +833,7 @@ def main():
             raise HistoryError('--query must not be empty')
         output, code = run(args)
     except (HistoryError, sqlite3.Error, OSError, ValueError) as exc:
-        output, code = dict(error=str(exc), warnings=[], complete=False), 2
+        output, code = dict(error=str(exc), warnings=[], complete=False, **getattr(exc, 'details', {})), 2
     print(json.dumps(safe_output(output), ensure_ascii=False, indent=2))
     return code
 

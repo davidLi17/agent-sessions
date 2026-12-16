@@ -40,7 +40,9 @@ WRAPPER_TAGS_RE = re.compile(
 
 
 class HistoryError(Exception):
-    pass
+    def __init__(self, message, **details):
+        super().__init__(message)
+        self.details = details
 
 
 def warn(warnings, message):
@@ -281,6 +283,25 @@ def merge_session_records(existing, incoming):
     return merged
 
 
+def resolve_session(records, prefix):
+    exact = [r for r in records if r['id'] == prefix]
+    matches = exact or [r for r in records if r['id'].startswith(prefix)]
+    if not matches:
+        raise HistoryError('Session not found: ' + prefix)
+    if len(matches) == 1:
+        return matches[0]
+    candidates = []
+    for r in matches[:10]:
+        row = dict(session_id=r['id'], title=r.get('title') or r.get('preview') or None,
+                   last_activity=r.get('updated_at_ms') or None, workspace=(r.get('workspaces') or [None])[0])
+        if r.get('has_transcript') is False:
+            row['status'] = 'missing_body'
+        candidates.append(row)
+    raise HistoryError('Ambiguous session prefix: ' + ', '.join(c['session_id'] for c in candidates),
+                       code='SESSION_AMBIGUOUS', candidates=candidates,
+                       total_candidates=len(matches), candidates_truncated=len(matches) > 10)
+
+
 class MultiStore:
     def __init__(self, roots):
         self.stores = [Store(r) for r in roots]
@@ -303,14 +324,7 @@ class MultiStore:
         return sorted(merged.values(), key=lambda r: (-r['updated_at_ms'], r['id']))
 
     def resolve(self, prefix):
-        records = self.catalog()
-        exact = [r for r in records if r['id'] == prefix]
-        matches = exact or [r for r in records if r['id'].startswith(prefix)]
-        if len(matches) != 1:
-            if matches:
-                raise HistoryError('Ambiguous session prefix: ' + ', '.join(r['id'] for r in matches))
-            raise HistoryError('Session not found: ' + prefix)
-        return matches[0]
+        return resolve_session(self.catalog(), prefix)
 
     def messages(self, session, offset, limit, commentary=False, ordinal=None):
         return self.stores[0].messages(session, offset, limit, commentary=commentary, ordinal=ordinal)
@@ -450,14 +464,7 @@ class Store:
         return sorted(records.values(), key=lambda r: (-r['updated_at_ms'], r['id']))
 
     def resolve(self, prefix):
-        records = self.catalog()
-        exact = [r for r in records if r['id'] == prefix]
-        matches = exact or [r for r in records if r['id'].startswith(prefix)]
-        if len(matches) != 1:
-            if matches:
-                raise HistoryError('Ambiguous session prefix: ' + ', '.join(r['id'] for r in matches))
-            raise HistoryError('Session not found: ' + prefix)
-        return matches[0]
+        return resolve_session(self.catalog(), prefix)
 
     def messages(self, session, offset, limit, commentary=False, ordinal=None):
         sid = session['id']
@@ -922,7 +929,7 @@ def main():
             raise HistoryError('--query must not be empty')
         output, code = run(args)
     except (HistoryError, sqlite3.Error, OSError, ValueError) as exc:
-        output, code = dict(error=str(exc), warnings=[], complete=False), 2
+        output, code = dict(error=str(exc), warnings=[], complete=False, **getattr(exc, 'details', {})), 2
     print(json.dumps(safe_output(output), ensure_ascii=False, indent=2))
     return code
 

@@ -326,6 +326,45 @@ def parser():
     return p
 
 
+def file_mtime(path):
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def ambiguity(matches):
+    groups = {}
+    for path in matches:
+        groups.setdefault(path.parent.name, []).append(path)
+    if len(groups) > 10:
+        ids = sorted(groups, key=lambda sid: (-max(map(file_mtime, groups[sid])), sid))[:10]
+    else:
+        ids = sorted(groups)
+    candidates = []
+    for sid in ids:
+        sources = groups[sid]
+        row = dict(session_id=sid, title=None, last_activity=None, workspace=None)
+        if len(sources) > 1:
+            row.update(status="multiple_sources", source_count=len(sources),
+                       source_dirs=[str(p.parent) for p in sources])
+        else:
+            try:
+                record = load_session(sources[0], keep_text=False)
+                row.update(title=redact(record["title"]) or None, workspace=record["workspace"] or None,
+                           last_activity=record["last_activity"] if record["_activity"] else None)
+                if record["id"] != sid:
+                    row.update(status="identity_conflict", header_id=record["id"])
+                elif not record["total_messages"]:
+                    row["status"] = "missing_body"
+            except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+                row["status"] = "metadata_error"
+        candidates.append(row)
+    return dict(error=f"session selector matched {len(matches)} logs: " + ", ".join(ids),
+                code="SESSION_AMBIGUOUS", candidates=candidates, total_candidates=len(groups),
+                candidates_truncated=len(groups) > 10)
+
+
 def run(args):
     root = args.root.expanduser().resolve()
     if not root.is_dir():
@@ -336,9 +375,15 @@ def run(args):
     if args.command == "read":
         exact = [p for p in paths if p.parent.name == args.session]
         matches = exact or [p for p in paths if p.parent.name.startswith(args.session)]
-        if len(matches) != 1:
-            raise ValueError(f"session selector matched {len(matches)} logs: " + ", ".join(p.parent.name for p in matches))
+        if not matches:
+            raise ValueError("session selector matched 0 logs: ")
+        if len(matches) > 1:
+            return ambiguity(matches), 2
         r = load_session(matches[0])
+        sid = matches[0].parent.name
+        if r["id"] != sid:
+            return dict(error="Session header ID differs from directory ID", code="SESSION_IDENTITY_UNCONFIRMED",
+                        session_id=sid, header_id=r["id"], status="identity_conflict"), 2
         messages = r["_messages"]
         sampling = args.head is not None or args.tail is not None
         if sampling and args.offset:

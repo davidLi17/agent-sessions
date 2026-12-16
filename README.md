@@ -83,7 +83,17 @@ read / search / list 在终端里输出可读文本，被程序调用时输出 J
 
 每次用户提问算一节，助手后续文字回复归入该节；目录给出节号、提问前 60 字、时间、助手回复字数和读取命令。默认读法：归一后的正文消息不超过 12 条、合计不超过 12000 字且来源完整时整段返回；其余返回首 4 条、尾 8 条和完整目录。截断消息给 `next_command` 续读，搜索片段给 `section` 和 `read_section`。结构化输出版本为 `agent-sessions/3`。
 
-报错示例：
+### 查看命令帮助
+
+`agent-sessions --help` 输出文本。程序可以用 `agent-sessions --json --help` 或 `agent-sessions --help --json` 读取同一份命令定义。也可以指定层级，例如 `agent-sessions read --json -h` 和 `agent-sessions skill install --help --json`。返回的 `command` 为 `help`，`help` 对象列出命令路径、用法、子命令、位置参数、选项、互斥组和示例。搜索字面值 `--help` 时用 `agent-sessions search --query=--help --json`。
+
+### ID 匹配多个会话时怎么选
+
+`read` 和 `export` 遇到同前缀的多个会话时返回 `SESSION_AMBIGUOUS`（退出码 3）。按 `error.details.candidates` 里的标题、最后活跃时间和工作目录确认目标，再执行该行的 `read`。导出时可先用 `read` 预览相同章节，确认后再执行这一行的 `export`。歧义阶段不会创建文件，导出默认仍为 Markdown。`next_command` 只供浏览命中平台的近期会话。
+
+最多展示 10 条，按活跃时间从新到旧排列。Claude Code 和 DSH 各自超过 10 个不同 ID 时，先按文件修改时间选取 10 个。若列表截断，可补长 ID 或用 `-p` 限定平台。同一平台有多份同 ID 来源且无法区分时，结果会列出来源目录，需先核对来源。
+
+### 报错示例
 
 ```text
 $ agent-sessions serch CDN --limit 1
@@ -94,7 +104,7 @@ $ agent-sessions serch CDN --limit 1
 
 完整的输出字段、错误码表和退出码见 [SKILL.md](SKILL.md)。
 
-做评测时可以关掉这些提示：设置 `AGENT_SESSIONS_PLAIN_ERRORS=1` 后，报错只保留错误码、错误信息和事实性的 `details`，去掉 `hint`、`next_command`、拼写纠错（`suggestion` 和带改好命令的候选列表 `suggestions`）和歧义候选的 `read` 命令，退出码不变。不设置时输出和以前完全一样。用它和默认输出做 A/B，就能量出“报错里写明下一步”对 Agent 有多大帮助。
+做评测时可以关掉这些提示：设置 `AGENT_SESSIONS_PLAIN_ERRORS=1` 后，报错只保留错误码、错误信息和事实性的 `details`，去掉 `hint`、`next_command`、拼写纠错（`suggestion` 和带改好命令的候选列表 `suggestions`）和歧义候选的 `read`、`export` 命令，退出码不变。用它和默认输出做 A/B，就能量出“报错里写明下一步”对 Agent 有多大帮助。
 
 ```text
 $ AGENT_SESSIONS_PLAIN_ERRORS=1 agent-sessions serch CDN --limit 1
