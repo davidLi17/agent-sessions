@@ -27,7 +27,7 @@ from pathlib import Path
 HOME = Path.home()
 WINDOWS = os.name == "nt"
 SKILL_ROOT = Path(__file__).resolve().parent.parent
-_conversation_spec = importlib.util.spec_from_file_location('conversation', Path(__file__).with_name('conversation.py'))
+_conversation_spec = importlib.util.spec_from_file_location('conversation', Path(__file__).resolve().with_name('conversation.py'))
 CONVERSATION = importlib.util.module_from_spec(_conversation_spec)
 _conversation_spec.loader.exec_module(CONVERSATION)
 # Backends bundled next to this file (repo layout: <root>/scripts/agent_sessions.py + <root>/backends/<name>/sessions.py)
