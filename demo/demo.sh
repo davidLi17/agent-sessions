@@ -9,7 +9,7 @@ CLI="$ROOT/scripts/agent_sessions.py"
 PAUSE="${DEMO_PAUSE:-0}"
 
 export HOME="$ROOT/fixtures/demo-home"
-unset DSH_HOME CODEX_HOME CLAUDE_CONFIG_DIR AGY_HOME AGENT_SESSIONS_BACKENDS AGENT_SESSIONS_PLAIN_ERRORS
+unset DSH_HOME CODEX_HOME CLAUDE_CONFIG_DIR AGY_HOME PI_CODING_AGENT_DIR OMP_CODING_AGENT_DIR FREEHAND_HOME AGENT_SESSIONS_BACKENDS AGENT_SESSIONS_PLAIN_ERRORS
 
 if ! command -v zstd >/dev/null && ! "$PY" -c "import compression.zstd" 2>/dev/null; then
   echo "提示：Python 3.13 及以下需要 zstd 命令，否则 DSH 的 7 个会话读不到（macOS: brew install zstd）。" >&2

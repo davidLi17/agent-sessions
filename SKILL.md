@@ -1,6 +1,7 @@
 ---
 name: agent-sessions
-description: 跨 DSH（DeepSeek Harness）、Codex、Claude Code、AgY（Antigravity）四个客户端只读检索本机历史会话，恢复以前确认过的决定、约束、偏好和踩坑经验。用户给出任意会话 ID（不说平台也行）、会话标题、关键词或大概描述，要求“读一下这个会话”“找之前聊过的”“搜历史讨论”“接着之前的任务做”“看最近聊了什么”时使用。统一入口是 `agent-sessions` 命令。
+disable-model-invocation: true
+description: 跨 DSH（DeepSeek Harness）、Codex、Claude Code、AgY（Antigravity）、Pi、Oh My Pi（OMP）、Freehand 七个客户端只读检索本机历史会话，恢复以前确认过的决定、约束、偏好和踩坑经验。用户给出任意会话 ID（不说平台也行）、会话标题、关键词或大概描述，要求“读一下这个会话”“找之前聊过的”“搜历史讨论”“接着之前的任务做”“看最近聊了什么”时使用。统一入口是 `agent-sessions` 命令。
 ---
 
 # agent-sessions：跨客户端历史会话检索
@@ -17,8 +18,9 @@ description: 跨 DSH（DeepSeek Harness）、Codex、Claude Code、AgY（Antigra
 
 ```bash
 agent-sessions read <会话ID>            # 自动识别平台；短会话整段读；长会话首4条+尾8条+完整目录
-agent-sessions search "<关键词>"        # 四个平台并发全量搜索，按最近活跃排序
-agent-sessions list --limit 10          # 四个平台最近的会话
+agent-sessions search "<关键词>"        # 各平台并发全量搜索，按最近活跃排序
+agent-sessions list --limit 10          # 各平台最近的会话
+agent-sessions list -p pi,omp,freehand  # 仅查询 Pi、Oh My Pi 和 Freehand（oh-my-pi 是 omp 的别名）
 agent-sessions read <会话ID> --section 3,7   # 跳读第3、7节，也支持 3-5
 agent-sessions export <会话ID> --section 3-5 -o handoff.md  # 导出几节
 agent-sessions doctor                   # 检查各平台数据目录和后端脚本
@@ -34,7 +36,7 @@ Windows 在仓库目录执行 `python -B scripts/agent_sessions.py skill install
 1. 先执行 `agent-sessions read <会话ID>`。完整 ID、唯一前缀、`平台:ID` 都可用；平台别名为 `cc`、`claude`、`antigravity`。ID 有歧义时看 `SESSION_AMBIGUOUS` 的候选，不猜来源。
 2. 看 `directory`。每次用户提问算一节，包含这条提问和下一次提问前的全部助手文字回复；工具调用、工具返回和思考不算正文。节号从 1 开始；首次提问前的助手文字归第 0 节。目录提供节号、提问前 60 字、时间、助手字数和 `read_command`，由 CLI 按记录生成。
 3. 根据本轮目标一次选齐相关的节：`read <ID> --section 3`、`--section 3,7`、`--section 3-5`。组合可写 `--section 1,3-5`，结果按原顺序去重。搜索片段里的 `section` 和 `read_section` 可以直接跳到那节。
-4. 每条消息若有 `next_command`，直接执行它续读剩余文字，直至 `next_char_offset` 为 null。四家都支持 `--ordinal N --char-offset C --max-chars M`。`index` 是存储序号，可能不连续；`position` 是归一后从 0 开始的消息位置，不用存储序号做加减来翻页。
+4. 每条消息若有 `next_command`，直接执行它续读剩余文字，直至 `next_char_offset` 为 null。各平台都支持 `--ordinal N --char-offset C --max-chars M`。`index` 是存储序号，可能不连续；`position` 是归一后从 0 开始的消息位置，不用存储序号做加减来翻页。
 5. 看 `coverage`：`read_positions` 是本次返回的位置，`unread_ranges` 是未返回的消息区间（含两端），`truncated_messages` 是未读完或从中间开始读的正文。`complete` 仅表示本次响应是否含完整会话；CLI 不记录跨次读取进度。`partial` 表示来源缺失或解析不完整，此时目录和数量只覆盖已取得的内容。
 
 默认短会话条件为归一后的用户/助手正文消息 ≤12 条、正文合计 ≤12000 字，且来源完整。满足时返回整段，即使其中单条超过默认 4000 字也完整返回；显式 `--max-chars` 仍按用户指定截断。长会话一次返回开头 4 条、结尾 8 条和完整目录。字数为 Unicode 字符数，含正文换行，不是字节或模型令牌数。助手过程文字也计入消息；历史搜索仍沿用原来的筛选范围。
@@ -58,7 +60,7 @@ agent-sessions export <会话ID> -o handoff.md        # 新建 UTF-8 文件
 - 把描述提炼成 1～3 个有辨识度的关键词（项目名、工具名、报错、核心名词）分别搜，按会话 ID 合并。搜索是字面匹配，相关性靠读片段判断。
 - 关键词以 `-` 开头（比如命令行参数 `--encode`）时写成 `search --query=--encode`；直接写 `search --encode` 会被当成未知选项。`--title`、`--workspace` 的值以 `-` 开头时同样用 `=` 连接。
 - 用 `-p dsh,agy`、`--workspace <路径>`、`--title`、`--since 2026-12-01`、`--until` 缩小范围。`--since` 含下界，`--until` 不含，时区按 Asia/Shanghai。
-- 默认全量扫描，四个平台并发；只想快速看最近的会话时加 `--recent-only`，代价是可能漏掉较早的会话。
+- 默认全量扫描，各平台并发；只想快速看最近的会话时加 `--recent-only`，代价是可能漏掉较早的会话。
 - 末尾 `platforms` 汇总每个平台的命中数、耗时和告警；带 `*` 或 `partial: true` 表示该平台有部分会话读不到正文，汇报覆盖范围时要说明。
 
 ## 输出与报错

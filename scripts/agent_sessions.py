@@ -27,7 +27,7 @@ from pathlib import Path
 HOME = Path.home()
 WINDOWS = os.name == "nt"
 SKILL_ROOT = Path(__file__).resolve().parent.parent
-_conversation_spec = importlib.util.spec_from_file_location('conversation', Path(__file__).with_name('conversation.py'))
+_conversation_spec = importlib.util.spec_from_file_location('conversation', Path(__file__).resolve().with_name('conversation.py'))
 CONVERSATION = importlib.util.module_from_spec(_conversation_spec)
 _conversation_spec.loader.exec_module(CONVERSATION)
 # Backends bundled next to this file (repo layout: <root>/scripts/agent_sessions.py + <root>/backends/<name>/sessions.py)
@@ -84,12 +84,26 @@ BACKENDS = {
         "doctor": True,
     },
 }
-ALIASES = {"antigravity": "agy", "claude": "claude-code", "cc": "claude-code"}
+for name, label in (("pi", "Pi"), ("omp", "Oh My Pi"), ("freehand", "Freehand")):
+    BACKENDS[name] = {
+        "label": label,
+        "script": BUNDLED / name / "sessions.py",
+        "workspace_flag": "--workspace",
+        "search_extra": [],
+        "recent_extra": ["--recent-only"],
+        "read_flags": {"head", "tail", "char_offset"},
+        "list_key": "results",
+        "doctor": True,
+    }
+ALIASES = {"antigravity": "agy", "claude": "claude-code", "cc": "claude-code", "oh-my-pi": "omp"}
 SKILL_TARGETS = {
     "dsh": {"roots": (".dsh",), "skills_dir": ".dsh/skills"},
     "codex": {"roots": (".codex",), "skills_dir": ".codex/skills"},
     "claude-code": {"roots": (".claude",), "skills_dir": ".claude/skills"},
     "agy": {"roots": (".gemini/antigravity", ".gemini/antigravity-cli", ".agents"), "skills_dir": ".agents/skills"},
+    "pi": {"roots": (".pi",), "skills_dir": ".pi/agent/skills"},
+    "omp": {"roots": (".omp",), "skills_dir": ".omp/agent/skills"},
+    "freehand": {"roots": (".freehand",), "skills_dir": ".freehand/skills"},
 }
 
 
@@ -663,6 +677,8 @@ def cmd_search(a):
                 "--max-chars", str(a.max_chars), *filter_args(n, a)]
         if a.full_scan:
             argv += BACKENDS[n]["search_extra"]
+        else:
+            argv += BACKENDS[n].get("recent_extra", [])
         jobs[n] = argv
     res = fan_out(jobs)
     results, status = [], []
@@ -1666,7 +1682,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     def common(sp, filters=True):
         fmt_flags(sp, argparse.SUPPRESS)
-        sp.add_argument("--platform", "-p", default=argparse.SUPPRESS, help="comma list: dsh,codex,claude-code,agy (default all)")
+        sp.add_argument("--platform", "-p", default=argparse.SUPPRESS, help=f"comma list: {','.join(BACKENDS)} (default all)")
         if filters:
             sp.add_argument("--title")
             sp.add_argument("--workspace", help="workspace / cwd path filter")
